@@ -29,6 +29,21 @@ Aucune dépendance, aucun build : vanilla JS, Manifest V3, Chrome ≥ 116.
 - **Sécurité anti-changement de page** : chaque description porte un numéro de génération + une empreinte d'élément. Si la page change, les actions restantes sont annulées et Horde reçoit une description à jour (jamais de clic à l'aveugle).
 - **Garde-fous** : refus matériel des champs mot de passe et fichier, limite de 15 étapes / 8 actions par tour, bouton d'arrêt toujours visible, clé API stockée localement.
 
+## Version Violentmonkey (userscript)
+
+Une version **userscript** de Horde est disponible : `violentmonkey/horde.user.js`.
+
+1. Installez l'extension [Violentmonkey](https://violentmonkey.github.io/) (Chrome, Edge, Firefox).
+2. Cliquez sur l'icône Violentmonkey → « Créer un nouveau script ».
+3. Remplacez tout le contenu par celui de `violentmonkey/horde.user.js`, puis enregistrez (Ctrl+S).
+
+Fonctionnement :
+
+- Un bouton **🐴** apparaît en bas à droite de chaque page : il ouvre le panneau de chat de Horde.
+- Même protocole que l'extension : page en texte étiqueté, souris virtuelle, actions `CLIC`/`ECRIS`/`TOUCHE`/`OUVRE`/`SCROLL`/`FIN`.
+- **Reprise de tâche après navigation** : quand Horde navigue (clic sur un lien ou `OUVRE`), l'état de la tâche est conservé par le gestionnaire de userscripts et la boucle reprend automatiquement sur la nouvelle page.
+- Limites par rapport à l'extension : pas de groupe d'onglets dédié (Horde travaille dans l'onglet courant), pas de panneau latéral natif Chrome.
+
 ## Modèle IA
 
 L'extension interroge l'API [AI Horde](https://aihorde.net) (`oai.aihorde.net`, compatible OpenAI). Par défaut, une clé anonyme est utilisée ; vous pouvez mettre votre propre clé dans les réglages du panneau (⚙) et choisir le modèle parmi ceux disponibles.
