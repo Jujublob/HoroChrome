@@ -2,7 +2,7 @@
 // (compatible OpenAI), parsing tolérant des réponses, exécution séquentielle des actions.
 //
 // L'agent Horde travaille uniquement dans SON espace de travail : un groupe d'onglets
-// Chrome créé automatiquement ("🐴 Horde"). L'utilisateur navigue en parallèle ailleurs,
+// Chrome créé automatiquement ("Horde"). L'utilisateur navigue en parallèle ailleurs,
 // sans être dérangé : les onglets de l'IA s'ouvrent en arrière-plan dans ce groupe.
 
 const API_URL = 'https://oai.aihorde.net/v1/chat/completions';
@@ -116,7 +116,6 @@ function systemPrompt() {
     '- Après OUVRE, un SCROLL ou un clic qui change la page : TERMINE ta réponse sur cette action. Les nouvelles étiquettes arrivent au tour suivant — ne continue jamais avec des étiquettes d\'avant le changement.',
     '- Si une action a échoué (message « la page a changé » ou « étiquette inconnue »), ne la réessaie pas à l\'aveugle : observe la NOUVELLE description fournie et adapte-toi.',
     '- Élément marqué « hors écran » : fais SCROLL d\'abord, ou clique quand même (défilement automatique) seulement si tu es sûr de son étiquette.',
-    '- Ne tape jamais de mot de passe ni de donnée bancaire : réponds FIN "Je ne peux pas saisir de mot de passe ni de données bancaires — fais-le toi-même".',
     '- Reste strictement dans la tâche demandée. Une liste déroulante se remplit avec ECRIS + le texte exact du choix.',
     '- Réponds UNIQUEMENT avec des lignes d\'action du protocole (aucune prose, aucun bloc de code), sauf le texte entre guillemets.'
   ].join('\n');
