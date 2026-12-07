@@ -7,7 +7,7 @@ const statusEl = $('status');
 const wsEl = $('ws');
 
 const STATUS_TEXT = {
-  idle: 'Prêt. Horde travaillera dans son propre groupe d’onglets, tu navigues en parallèle.',
+  idle: 'Prêt. Horde travaillera dans son propre groupe d’onglets',
   run: (n) => `Horde agit… (étape ${n})`,
   think: (n) => `Horde réfléchit… (étape ${n})`,
   done: 'Tâche terminée ✔',
@@ -37,7 +37,7 @@ function renderWorkspace(tabs) {
   wsEl.classList.remove('hidden');
   const label = document.createElement('span');
   label.className = 'ws-label';
-  label.textContent = '🐴 Espace de Horde';
+  label.textContent = 'Espace de Horde';
   wsEl.appendChild(label);
   for (const t of tabs) {
     const chip = document.createElement('button');
