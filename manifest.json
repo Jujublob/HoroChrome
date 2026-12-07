@@ -1,1 +1,38 @@
-code principal de l'extention
+{
+  "manifest_version": 3,
+  "name": "HoroChrome",
+  "version": "1.0.0",
+  "description": "Agent IA Horde dans le navigateur : il lit la page en texte, clique avec une souris virtuelle et tape au clavier.",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "storage",
+    "tabs",
+    "tabGroups",
+    "scripting",
+    "sidePanel"
+  ],
+  "host_permissions": [
+    "https://oai.aihorde.net/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "HoroChrome"
+  },
+  "side_panel": {
+    "default_path": "panel/panel.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

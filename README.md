@@ -1,2 +1,40 @@
 # HoroChrome
-Extension Chrome pour utiliser des models Horde dans le navigateur. Ils sont cencé pouvoir faire des taches et s'organiser par agents.
+
+**Horde** — un agent IA (AI Horde) directement dans Chrome, sous forme de panneau latéral.
+Horde lit les pages en **texte pur** (jamais d'image), clique avec une **souris virtuelle**, tape au clavier et navigue — **dans son propre espace de travail**, pendant que vous naviguez ailleurs en parallèle.
+
+## Installation
+
+1. Téléchargez ou clonez ce dépôt.
+2. Ouvrez `chrome://extensions`, activez le **mode développeur**.
+3. « Charger l'extension non empaquetée » → sélectionnez le dossier du projet.
+4. Cliquez sur l'icône HoroChrome dans la barre d'outils : le panneau s'ouvre.
+
+Aucune dépendance, aucun build : vanilla JS, Manifest V3, Chrome ≥ 116.
+
+## Utilisation
+
+1. Décrivez une tâche dans le panneau, par exemple :
+   « ouvre duckduckgo.com, cherche un vol Paris–Rome en mai et garde le moins cher ouvert »
+2. Horde crée automatiquement son **groupe d'onglets « 🐴 Horde »** (violet) et y travaille **en arrière-plan** — votre navigation n'est jamais dérangée.
+3. Suivez les actions dans le journal du panneau ; la barre « Espace de Horde » liste ses onglets (cliquables).
+4. Bouton **⇥** : confiez à Horde l'onglet que vous regardez — il travaillera dessus.
+
+## Comment ça marche
+
+- **Page → texte 100 %** : chaque élément interactif reçoit une étiquette (`A`, `B`, … `Z`, `AA`…). Horde répond uniquement par étiquettes — aucune coordonnée, aucune image envoyée à l'IA.
+- **Souris virtuelle** : curseur animé indépendant de votre vraie souris, avec tooltip d'étiquette visée ; le clic réel est déclenché pour la page.
+- **Écriture** : champs, zones de texte, listes déroulantes (choix par texte exact), `ECRIS+` pour ajouter.
+- **Navigation** : action `OUVRE "https://…"` — la page s'ouvre dans un nouvel onglet de son espace ; les liens cliqués y naviguent naturellement.
+- **Sécurité anti-changement de page** : chaque description porte un numéro de génération + une empreinte d'élément. Si la page change, les actions restantes sont annulées et Horde reçoit une description à jour (jamais de clic à l'aveugle).
+- **Garde-fous** : refus matériel des champs mot de passe et fichier, limite de 15 étapes / 8 actions par tour, bouton d'arrêt toujours visible, clé API stockée localement.
+
+## Modèle IA
+
+L'extension interroge l'API [AI Horde](https://aihorde.net) (`oai.aihorde.net`, compatible OpenAI). Par défaut, une clé anonyme est utilisée ; vous pouvez mettre votre propre clé dans les réglages du panneau (⚙) et choisir le modèle parmi ceux disponibles.
+
+## Confidentialité
+
+- Aucune donnée n'est envoyée ailleurs qu'à l'API AI Horde choisie.
+- La clé API reste dans le stockage local de votre navigateur.
+- Les pages que Horde visite ne sont décrites à l'IA que sous forme de texte simplifié.

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <title>Horde — HoroChrome</title>
+  <link rel="stylesheet" href="panel.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <path d="M4 3 L4 12 Q4 17 8 19 L6 22 L9 22 L11 19.6 Q12 19.8 13 19.6 L15 22 L18 22 L16 19 Q20 17 20 12 L20 3 L16.5 6.5 L7.5 6.5 Z" fill="currentColor"/>
+      </svg>
+      <span class="name">Horde</span>
+      <span class="sub">par HoroChrome</span>
+    </div>
+    <div class="tools">
+      <button id="btn-clear" title="Nouvelle tâche (vide la conversation)">✚</button>
+      <button id="btn-settings" title="Réglages">⚙</button>
+    </div>
+  </header>
+
+  <div id="ws" class="ws hidden"></div>
+
+  <div id="settings" class="hidden">
+    <label for="sel-model">Modèle AI Horde</label>
+    <select id="sel-model"></select>
+    <label for="in-key">Clé API Horde (vide = clé anonyme)</label>
+    <input id="in-key" type="password" placeholder="0000000000" autocomplete="off" />
+    <label class="check"><input id="in-badges" type="checkbox" /> Afficher les étiquettes sur les pages de Horde</label>
+    <button id="btn-save">Enregistrer</button>
+    <p class="hint">Obtenez une clé sur <span class="url">aihorde.net</span> — la clé reste dans votre navigateur.</p>
+  </div>
+
+  <main id="log"></main>
+
+  <footer>
+    <div id="status" class="status idle">Prêt. Horde travaillera dans son propre groupe d'onglets, tu navigues en parallèle.</div>
+    <div class="row">
+      <textarea id="in" rows="2" placeholder="Ex : ouvre duckduckgo.com, cherche un vol Paris–Rome en mai et garde le moins cher ouvert"></textarea>
+      <button id="btn-claim" title="Donner l'onglet affiché à Horde (il travaillera dessus)">⇥</button>
+      <button id="btn-send" title="Lancer Horde">▶</button>
+      <button id="btn-stop" title="Arrêter Horde" class="hidden">■</button>
+    </div>
+  </footer>
+
+  <script src="panel.js"></script>
+</body>
+</html>
