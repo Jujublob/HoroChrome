@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChromHorde (Violentmonkey)
 // @namespace    chromhorde
-// @version      1.1.0
-// @description  Agent IA Horde dans le navigateur. Version Violentmonkey : lit la page en texte pur avec étiquettes, clique avec une souris virtuelle, tape au clavier et navigue — la tâche reprend automatiquement après chaque navigation.
+// @version      2.6.1
+// @description  Agent IA Horde : pilote le navigateur, cible mieux Discord et conserve le contexte pour reprendre les tâches.
 // @author       ChromHorde
 // @match        *://*/*
 // @exclude      https://oai.aihorde.net/*
@@ -13,16 +13,10 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_addStyle
 // @connect      oai.aihorde.net
+// @connect      aihorde.net
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
-
-// Horde (userscript Violentmonkey) — même protocole que l'extension ChromHorde :
-// page -> texte étiqueté (A, B, C...), réponses = lignes d'action (CLIC, ECRIS, TOUCHE,
-// OUVRE, SCROLL, FIN), souris virtuelle animée, sécurité anti-changement de page.
-// Différence avec l'extension : pas de groupe d'onglets ni de panneau latéral Chrome.
-// Horde travaille dans l'onglet courant ; après une navigation (clic sur un lien, OUVRE),
-// l'état de la tâche est conservé via GM_setValue et la boucle reprend sur la nouvelle page.
 
 (() => {
   'use strict';
@@ -41,74 +35,142 @@
   ];
   const TIMEOUT_MS = 300000;
   const MODELS_TIMEOUT_MS = 20000;
-  const MAX_STEPS = 15;
+  const MAX_STEPS = 20;
   const MAX_ACTIONS_PER_TURN = 8;
   const REPLY_TOKENS = 700;
   const PROMPT_BUDGET_CHARS = 8000;
   const MAX_ELEMENTS = 90;
   const MAX_TEXT_CHARS = 7000;
-  const CURSOR_MS = 380;
+  const CURSOR_MS = 650;
+  const SETTLE_MS = 450;
   const TASK_KEY = 'hordeTask';
-  const RESUME_DELAY_MS = 1200;
+  const LOG_KEY = 'hordeLog';
+  const RESUME_DELAY_MS = 1500;
+  const NAV_WINDOW_MS = 20000;   // une tâche ne reprend que si la navigation date de moins de 20 s
+  const MAX_FIN_REJECTS = 2;
+  const ACCENT = '#5aa0e6';
 
   // ---------- état ----------
 
+  const DEFAULT_SHORTCUTS = 'discord = https://discord.com/channels/@me/1424482883350958250';
+
   const settings = {
     key: GM_getValue('hordeKey', ANON_KEY),
-    model: GM_getValue('hordeModel', FALLBACK_MODELS[0])
+    model: GM_getValue('hordeModel', FALLBACK_MODELS[0]),
+    shortcuts: GM_getValue('hordeShortcuts', DEFAULT_SHORTCUTS)
   };
+
+  let scrollWarned = '';
+  let emptyWaits = 0;
+  const WRITE_RE = /(?:^|[^\p{L}])(envoie|envoyer|écris|ecris|écrire|tape|taper|cherche|chercher|recherche|poste|poster|remplis|remplir|send|write|type|search)(?![\p{L}])/iu;
+
+  // Raccourcis « nom = URL » (un par ligne) : « ouvre discord » ouvre l'URL exacte, pas la page d'accueil.
+  function userShortcuts() {
+    const out = {};
+    for (const l of String(settings.shortcuts || '').split('\n')) {
+      const m = /^\s*([^=\s][^=]*?)\s*=\s*(https?:\/\/\S+)\s*$/i.exec(l);
+      if (m) out[m[1].toLowerCase()] = m[2];
+    }
+    return out;
+  }
+
+  function shortcutPromptLines() {
+    const sc = userShortcuts();
+    const keys = Object.keys(sc);
+    if (!keys.length) return [];
+    return ['', "RACCOURCIS DE L'UTILISATEUR (utilise ces URL EXACTES avec OUVRE, jamais la page d'accueil du site) :",
+      ...keys.map(k => `${k} → ${sc[k]}`), ''];
+  }
+
+  // Logo officiel d'AI Horde pour le bouton rond : téléchargé une fois, puis gardé en cache (data URI).
+  const LOGO_URL = 'https://aihorde.net/assets/img/logo.png';
+
+  function loadLogo(cb) {
+    const cached = GM_getValue('hordeLogo', '');
+    if (cached) { cb(cached); return; }
+    try {
+      GM_xmlhttpRequest({
+        method: 'GET', url: LOGO_URL, responseType: 'arraybuffer', timeout: 15000,
+        onload: (r) => {
+          try {
+            if (r.status < 200 || r.status >= 300 || !r.response) return;
+            const bytes = new Uint8Array(r.response);
+            let bin = '';
+            for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+            const uri = 'data:image/png;base64,' + btoa(bin);
+            if (uri.length < 600000) GM_setValue('hordeLogo', uri);
+            cb(uri);
+          } catch {}
+        },
+        onerror: () => {}, ontimeout: () => {}
+      });
+    } catch {}
+  }
 
   let modelsCache = null;
-
-  // État de la tâche : persiste à travers les navigations via GM_setValue.
   let task = null;
+  let navigating = false;
+  let resumed = false;
+  let panelW = Math.max(300, Number(GM_getValue('hordeWidth', 400)) || 400);
+  let isOpen = false;
+  let ui = null;
+  let logStore = [];
 
-  const state = {
-    gen: 0,
-    labels: new Map(),
-    cursor: null,
-    cursorLabel: null
-  };
+  const state = { gen: 0, labels: new Map(), cursor: null, cursorLabel: null, cursorTimer: 0 };
 
   const clip = (s, n) => {
     s = (s || '').replace(/\s+/g, ' ').trim();
     return s.length > n ? s.slice(0, n - 1) + '…' : s;
   };
-
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-  // ---------- persistance de la tâche ----------
+  function h(tag, props, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (k === 'class') e.className = v;
+      else if (k === 'text') e.textContent = v;
+      else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+      else e.setAttribute(k, v);
+    }
+    for (const c of kids.flat()) if (c != null) e.append(c.nodeType ? c : document.createTextNode(String(c)));
+    return e;
+  }
 
-  function saveTask() {
+  // Largeur réellement disponible pour la page (le panneau en mange une partie).
+  const vw = () => innerWidth - (isOpen ? panelW : 0);
+
+  // ---------- persistance ----------
+
+  function saveTask(nav) {
     if (!task) { GM_deleteValue(TASK_KEY); return; }
     GM_setValue(TASK_KEY, {
       active: task.running,
       goal: task.goal,
       history: task.history.slice(-8),
       pending: task.pending,
-      step: task.step
+      step: task.step,
+      actions: task.actions,
+      finRejects: task.finRejects,
+      autoClicks: task.autoClicks || 0,
+      typed: task.typed || 0,
+      paused: !!task.paused,
+      resumeAt: task.resumeAt || 0,
+      pauseReason: task.pauseReason || '',
+      completed: !!task.completed,
+      nav: nav || 0
     });
   }
 
-  function loadTask() {
-    const d = GM_getValue(TASK_KEY, null);
-    if (!d || !d.active) return null;
-    return {
-      running: true,
-      goal: d.goal || '',
-      history: Array.isArray(d.history) ? d.history : [],
-      pending: d.pending || '',
-      step: d.step || 0,
-      log: []
-    };
-  }
+  let resumeTimer = 0;
 
   function clearTask() {
     task = null;
+    if (resumeTimer) clearTimeout(resumeTimer);
+    resumeTimer = 0;
     GM_deleteValue(TASK_KEY);
   }
 
-  // ---------- API AI Horde (via GM_xmlhttpRequest) ----------
+  // ---------- API AI Horde ----------
 
   function gmFetchJson(url, options) {
     return new Promise((resolve, reject) => {
@@ -119,31 +181,57 @@
         data: options.body || undefined,
         timeout: options.timeout || TIMEOUT_MS,
         responseType: 'text',
-        onload: (r) => resolve({ status: r.status, text: r.responseText }),
+        onload: (r) => resolve({ status: r.status, text: r.responseText, headers: r.responseHeaders || '' }),
         onerror: () => reject(new Error('erreur réseau')),
         ontimeout: () => reject(new Error('délai dépassé'))
       });
     });
   }
 
-  async function hordeChat(model, messages, key) {
-    try {
-      const r = await gmFetchJson(API_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-        body: JSON.stringify({ model, messages, temperature: 0.25, max_tokens: REPLY_TOKENS })
-      });
-      if (r.status < 200 || r.status >= 300) {
-        let m = (r.text || '').slice(0, 300);
-        try { const j = JSON.parse(m || r.text); m = j?.error?.message || j?.error || j?.message || m; } catch {}
-        throw new Error(`AI Horde (${r.status}) : ${m}`);
-      }
-      const d = JSON.parse(r.text);
-      if (!d.choices?.length) throw new Error("Réponse inattendue de l'API (aucun 'choices').");
-      return d.choices[0].message?.content || '';
-    } catch (e) {
-      throw new Error(`AI Horde : ${e.message}`);
+  function retryAfterFromHeaders(headers) {
+    const raw = String(headers || '').match(/^retry-after:\s*(.+)$/im)?.[1]?.trim();
+    if (!raw) return 0;
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 7 * 24 * 60 * 60 * 1000);
+    const date = Date.parse(raw);
+    return Number.isFinite(date) ? Math.max(0, Math.min(date - Date.now(), 7 * 24 * 60 * 60 * 1000)) : 0;
+  }
+
+  async function hordeChatOnce(model, messages, key) {
+    const r = await gmFetchJson(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: REPLY_TOKENS })
+    });
+    if (r.status < 200 || r.status >= 300) {
+      let m = (r.text || '').slice(0, 300);
+      try { const j = JSON.parse(r.text); m = j?.error?.message || j?.error || j?.message || m; } catch {}
+      const err = new Error(`(${r.status}) ${m}`);
+      err.status = r.status;
+      err.retryAfterMs = retryAfterFromHeaders(r.headers);
+      err.retry = r.status >= 500 || r.status === 429;
+      throw err;
     }
+    const d = JSON.parse(r.text);
+    if (!d.choices?.length) throw new Error("réponse inattendue de l'API (aucun 'choices')");
+    return d.choices[0].message?.content || '';
+  }
+
+  async function hordeChat(model, messages, key) {
+    let lastErr;
+    for (let i = 0; i < 3; i++) {
+      try {
+        return await hordeChatOnce(model, messages, key);
+      } catch (e) {
+        lastErr = e;
+        // Un 429 peut représenter un vrai quota : ne pas le marteler avec des retries courts.
+        if (e.status === 429 || e.retryAfterMs > 0) break;
+        const transient = e.retry || /réseau|délai/.test(e.message);
+        if (!transient || !task || !task.running) break;
+        await sleep(2500 * (i + 1));
+      }
+    }
+    throw new Error(`AI Horde : ${lastErr.message}`);
   }
 
   async function listModels() {
@@ -161,36 +249,28 @@
     return modelsCache.length ? modelsCache : FALLBACK_MODELS;
   }
 
-  // ---------- prompt système ----------
+  // ---------- sites connus (OUVRE Discord → vraie URL) ----------
 
-  function systemPrompt() {
-    return [
-      "Tu es Horde, l'agent IA du userscript Violentmonkey « Horde ». Tu réponds en français, sauf si l'utilisateur écrit dans une autre langue.",
-      "Tu agis dans l'onglet courant du navigateur de l'utilisateur. Après une navigation, ta tâche reprend automatiquement : ne t'en inquiète pas.",
-      "La page te parvient en TEXTE PUR (jamais d'image) : chaque élément interactif porte une ÉTIQUETTE (A, B, ... Z, AA, AB...). Tu agis uniquement par étiquettes — jamais au pixel.",
-      '',
-      'PROTOCOLE DE RÉPONSE — uniquement des lignes d\'action, dans l\'ordre d\'exécution :',
-      'CLIC <étiquette>                  clique l\'élément (ex : CLIC B)',
-      'ECRIS <étiquette> "texte"         clique l\'élément puis y écrit le texte (remplace le contenu)',
-      'ECRIS+ <étiquette> "texte"        ajoute le texte à la fin du contenu existant',
-      'TOUCHE <touche>                   Entrée, Tab, Échap, Haut, Bas, Gauche, Droite, Espace, Suppr',
-      'OUVRE "https://..."               navigue vers cette URL (même onglet) ; sa description t\'arrive au tour suivant',
-      'SCROLL haut | SCROLL bas          fait défiler la page',
-      'FIN "résumé"                      tâche terminée : dis à l\'utilisateur ce qui a été fait',
-      '',
-      'RÈGLES :',
-      '- Tu peux enchaîner plusieurs actions dans une seule réponse (max ' + MAX_ACTIONS_PER_TURN + '), ex : remplir plusieurs champs puis valider.',
-      '- Pour aller sur une adresse web précise : OUVRE. Dans un champ de recherche : ECRIS puis TOUCHE Entrée.',
-      '- La description = l\'état ACTUEL de la page. Utilise uniquement des étiquettes qui EXISTENT dans la description.',
-      '- Après OUVRE, un SCROLL ou un clic qui change la page : TERMINE ta réponse sur cette action. Les nouvelles étiquettes arrivent au tour suivant — ne continue jamais avec des étiquettes d\'avant le changement.',
-      '- Si une action a échoué (message « la page a changé » ou « étiquette inconnue »), ne la réessaie pas à l\'aveugle : observe la NOUVELLE description fournie et adapte-toi.',
-      '- Élément marqué « hors écran » : fais SCROLL d\'abord, ou clique quand même (défilement automatique) seulement si tu es sûr de son étiquette.',
-      '- Reste strictement dans la tâche demandée. Une liste déroulante se remplit avec ECRIS + le texte exact du choix.',
-      '- Réponds UNIQUEMENT avec des lignes d\'action du protocole (aucune prose, aucun bloc de code), sauf le texte entre guillemets.'
-    ].join('\n');
-  }
-
-  // ---------- parsing tolérant de la réponse (identique à l'extension) ----------
+  const SITES = {
+    discord: 'https://discord.com/channels/@me',
+    youtube: 'https://www.youtube.com',
+    google: 'https://www.google.com',
+    github: 'https://github.com',
+    gmail: 'https://mail.google.com',
+    twitter: 'https://x.com',
+    x: 'https://x.com',
+    reddit: 'https://www.reddit.com',
+    wikipedia: 'https://fr.wikipedia.org',
+    twitch: 'https://www.twitch.tv',
+    netflix: 'https://www.netflix.com',
+    amazon: 'https://www.amazon.fr',
+    facebook: 'https://www.facebook.com',
+    instagram: 'https://www.instagram.com',
+    deepl: 'https://www.deepl.com/fr/translator',
+    whatsapp: 'https://web.whatsapp.com',
+    telegram: 'https://web.telegram.org',
+    chatgpt: 'https://chatgpt.com'
+  };
 
   function normalizeUrl(u) {
     u = (u || '').trim().replace(/^["'`]+|["'`]+$/g, '');
@@ -198,6 +278,109 @@
     if (/^[\w-]+(\.[\w-]+)+([/?#].*)?$/.test(u)) return 'https://' + u;
     return null;
   }
+
+  const baseName = (host) => host.toLowerCase().replace(/^www\./, '').replace(/\.(com|fr|net|org|io|gg|tv)$/, '');
+
+  function resolveSite(s) {
+    const raw = (s || '').trim().replace(/^["'`]+|["'`.,;:!?]+$/g, '').trim();
+    if (!raw) return null;
+    const sc = userShortcuts();
+    if (/^https?:\/\//i.test(raw)) {
+      // la page d'accueil nue d'un site qui a un raccourci → on prend le raccourci
+      try {
+        const u = new URL(raw);
+        if ((u.pathname === '/' || u.pathname === '') && !u.search && sc[baseName(u.hostname)]) return sc[baseName(u.hostname)];
+      } catch {}
+      return raw;
+    }
+    const low = raw.toLowerCase();
+    const base = baseName(low);
+    if (sc[low] || sc[base]) return sc[low] || sc[base];
+    const url = normalizeUrl(raw);
+    if (url) return url;
+    return SITES[low] || SITES[base] || null;
+  }
+
+  // Les URLs « non pages » (API, webhooks…) ne doivent jamais servir de destination
+  // directe : elles affichent du JSON brut et font perdre la tâche.
+  function isPageLikeUrl(u) {
+    try {
+      const t = new URL(u);
+      if (/\/api(\/|$)/i.test(t.pathname)) return false;
+      if (/\/webhooks?\//i.test(t.pathname)) return false;
+      return true;
+    } catch { return false; }
+  }
+
+  function guessUrlFromGoal(goal) {
+    goal = goal || '';
+    // 1) les URLs écrites dans la tâche — on ignore les endpoints d'API/webhook et on
+    //    préfère la première URL « page » (ex : le lien du salon plutôt que le webhook).
+    const urls = [...goal.matchAll(/https?:\/\/[^\s"'«»<>]+/gi)].map(m => m[0].replace(/[.,;:!?)]+$/, ''));
+    const pages = urls.filter(isPageLikeUrl);
+    if (pages.length) return resolveSite(pages[0]);
+    // 2) « ouvre <site> »
+    const m = /\b(?:ouvre|ouvrir|va sur|aller sur|va à|open|go to|navigue (?:sur|vers)|rends-toi sur)\s+(?:le site\s+|la page\s+)?(\S+)/i.exec(goal);
+    if (m) { const r = resolveSite(m[1]); if (r) return r; }
+    // 3) un raccourci de l'utilisateur cité dans la tâche
+    const sc = userShortcuts();
+    for (const k of Object.keys(sc)) {
+      if (new RegExp('(^|[^\\w])' + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '([^\\w]|$)', 'i').test(goal)) return sc[k];
+    }
+    return null;
+  }
+
+  const alreadyThere = (url) => {
+    try {
+      const t = new URL(url);
+      if (t.hostname.replace(/^www\./, '') !== location.hostname.replace(/^www\./, '')) return false;
+      if (t.pathname === '/' || t.pathname === '') return true;
+      return location.pathname.startsWith(t.pathname);
+    } catch { return false; }
+  };
+
+  // ---------- prompt système ----------
+
+  function systemPrompt() {
+    return [
+      "Tu es Horde, un agent qui pilote le navigateur de l'utilisateur. Tu réponds en français, sauf si l'utilisateur écrit dans une autre langue.",
+      "Tu agis dans l'onglet courant. Après une navigation, ta tâche reprend automatiquement.",
+      "La page te parvient en TEXTE PUR : chaque élément interactif porte une ÉTIQUETTE (A, B, ... Z, AA, AB...). Tu agis uniquement par étiquettes.",
+      '',
+      "PROTOCOLE DE RÉPONSE — uniquement des lignes d'action, dans l'ordre d'exécution :",
+      'CLIC <étiquette>                  clique l\'élément (ex : CLIC B)',
+      'ECRIS <étiquette> "texte"         clique l\'élément puis y écrit le texte (remplace le contenu)',
+      'ECRIS+ <étiquette> "texte"        ajoute le texte à la fin du contenu existant',
+      'TOUCHE <touche>                   Entrée, Tab, Échap, Haut, Bas, Gauche, Droite, Espace, Suppr',
+      'OUVRE "https://..."               navigue vers cette URL (même onglet)',
+      'SCROLL haut | SCROLL bas          fait défiler la page',
+      'FIN "résumé"                      tâche terminée',
+      '',
+      'RÈGLES :',
+      '- RÈGLE N°1 : n\'écris JAMAIS FIN tant que tu n\'as pas exécuté les actions demandées ET constaté leur effet dans la description suivante. FIN au premier tour est presque toujours une erreur : "ACTIONS EXÉCUTÉES JUSQU\'ICI : 0" signifie que RIEN n\'a encore été fait.',
+      '- Si la tâche demande d\'ouvrir un site et que tu n\'es pas dessus (voir URL), ta première action est OUVRE.',
+      '- Si la tâche contient une URL, ou un raccourci listé plus bas, OUVRE cette URL exacte en premier (jamais la page d\'accueil du site).',
+      '- SCROLL est LENT et presque toujours inutile : n\'utilise PAS SCROLL si l\'élément voulu (bouton, lien, champ) figure déjà dans la liste, même s\'il n\'est pas en haut. Sur une page d\'accroche, cherche d\'abord un bouton « Continuer dans le navigateur » / « Ouvrir dans le navigateur » / « Se connecter » et CLIQUE dessus.',
+      '- DISCORD : si la description contient [DISCORD] et un « champ de message Discord », utilise immédiatement ECRIS sur cette étiquette. Ne clique JAMAIS sur « Recherche ou lance une conversation » pour envoyer un message. Si le bon correspondant est déjà ouvert, ne reclique pas sur son nom.',
+      ...shortcutPromptLines(),
+      '- Tu peux enchaîner plusieurs actions dans une réponse (max ' + MAX_ACTIONS_PER_TURN + '), ex : remplir un champ puis TOUCHE Entrée.',
+      '- Utilise uniquement des étiquettes qui EXISTENT dans la description actuelle.',
+      '- L’historique peut contenir des tâches précédentes : suis en priorité la dernière demande et ne répète pas les actions déjà confirmées.',
+      '- Après OUVRE, SCROLL, ou un clic qui change la page : TERMINE ta réponse sur cette action. Les nouvelles étiquettes arrivent au tour suivant.',
+      '- Si une action a échoué, ne la réessaie pas à l\'aveugle : observe la NOUVELLE description et adapte-toi.',
+      '- Élément « hors écran » : fais SCROLL d\'abord.',
+      '- Liste déroulante : ECRIS + le texte exact du choix.',
+      '- Réponds UNIQUEMENT avec des lignes d\'action (aucune prose, aucun bloc de code), sauf le texte entre guillemets.',
+      '',
+      'EXEMPLE — tâche « ouvre youtube et cherche chats » depuis une page quelconque :',
+      'tour 1 → OUVRE "https://www.youtube.com"',
+      'tour 2 → ECRIS C "chats"',
+      '         TOUCHE Entrée',
+      'tour 3 → FIN "Recherche « chats » lancée sur YouTube."'
+    ].join('\n');
+  }
+
+  // ---------- parsing tolérant de la réponse ----------
 
   function parseActions(text) {
     const res = { prose: [], actions: [], done: null };
@@ -211,7 +394,7 @@
 
       m = /^(?:OUVRE|OPEN|GOTO|NAVIGUE|NAVIGATE|VISITE)\b\s*(?:sur|à|vers|to)?\s*(.*)$/i.exec(l);
       if (m) {
-        const url = normalizeUrl(m[1]);
+        const url = resolveSite(m[1]);
         if (url) res.actions.push({ type: 'open', url });
         else res.prose.push(l);
         continue;
@@ -220,12 +403,9 @@
       m = /^(?:ECRIS|ÉCRIS|TYPE|WRITE)(\+)?\s*(?:([A-Z]{1,2})\b)?\s*(?:sur|dans|into|in)?\s*(.*)$/i.exec(l);
       if (m) {
         const label = m[2] ? m[2].toUpperCase() : null;
-        const tm = /["“](.*?)[”"]/.exec(m[3]);
-        if (tm) {
-          res.actions.push({ type: 'type', label, text: tm[1], append: m[1] === '+' });
-        } else if (label) {
-          res.actions.push({ type: 'click', label });
-        }
+        const tm = /["“](.*?)[”"]\s*$/.exec(m[3]) || /["“](.*?)[”"]/.exec(m[3]);
+        if (tm) res.actions.push({ type: 'type', label, text: tm[1], append: m[1] === '+' });
+        else if (label) res.actions.push({ type: 'click', label });
         continue;
       }
 
@@ -244,17 +424,18 @@
       m = /^([A-Z]{1,2})\s*[.,;!]?$/.exec(l);
       if (m) { res.actions.push({ type: 'click', label: m[1].toUpperCase() }); continue; }
 
-      m = /^([A-Z]{1,2}(\s*[,;]\s*[A-Z]{1,2})+)[.,;!]?$/.exec(l);
-      if (m) {
-        for (const lab of m[1].split(/[,;]/).map(s => s.trim()).filter(Boolean)) {
-          res.actions.push({ type: 'click', label: lab.toUpperCase() });
-        }
-        continue;
-      }
-
       res.prose.push(l);
     }
     return res;
+  }
+
+  // Les anciennes descriptions de page ne servent plus : on les retire pour économiser le contexte.
+  function stripOld(history) {
+    return history.map((m, i) => {
+      if (m.role !== 'user' || i === history.length - 1) return m;
+      const k = m.content.indexOf('\n\nDESCRIPTION ACTUELLE DE LA PAGE :');
+      return k < 0 ? m : { ...m, content: m.content.slice(0, k) + '\n(ancienne description de page omise)' };
+    });
   }
 
   function fitHistory(history) {
@@ -275,12 +456,12 @@
     return kept;
   }
 
-  // ---------- description de la page (snapshot) ----------
+  // ---------- description de la page ----------
 
   const INTERACTIVE = [
     'a[href]', 'button', 'input', 'select', 'textarea', 'summary',
     '[role="button"]', '[role="link"]', '[role="tab"]', '[role="checkbox"]', '[role="radio"]',
-    '[role="menuitem"]', '[role="combobox"]', '[role="switch"]', '[role="option"]',
+    '[role="menuitem"]', '[role="combobox"]', '[role="switch"]', '[role="option"]', '[role="textbox"]',
     '[onclick]', '[contenteditable="true"]', '[contenteditable=""]',
     '[tabindex]:not([tabindex="-1"])'
   ].join(',');
@@ -290,16 +471,90 @@
     if (r.width < 2 || r.height < 2) return false;
     const st = getComputedStyle(el);
     if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) < 0.05) return false;
-    if (el.closest('[aria-hidden="true"], hidden')) return false;
+    if (el.closest('[aria-hidden="true"], [hidden]')) return false;
     return true;
   }
 
   function inViewport(el) {
     const r = el.getBoundingClientRect();
-    return r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth;
+    return r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= vw();
+  }
+
+  const IS_DISCORD = () => /(^|\.)discord\.com$/i.test(location.hostname);
+
+  function discordComposerLabel(el) {
+    if (!el) return '';
+    const values = [
+      el.getAttribute('aria-label'), el.getAttribute('data-placeholder'),
+      el.getAttribute('placeholder'), el.getAttribute('title'),
+      el.querySelector?.('[data-placeholder]')?.getAttribute('data-placeholder'),
+      el.querySelector?.('[aria-label]')?.getAttribute('aria-label')
+    ].filter(Boolean);
+    return clip(values.find(v => /message|envoyer|send/i.test(v)) || values[0] || 'éditeur de message', 75);
+  }
+
+  function isDiscordComposer(el) {
+    if (!IS_DISCORD() || !el || !el.isContentEditable) return false;
+    const attrs = [el.getAttribute('aria-label'), el.getAttribute('data-placeholder'), el.getAttribute('placeholder'), el.getAttribute('title')]
+      .filter(Boolean).join(' ');
+    if (/rechercher|recherche|search|lancer une conversation|start a conversation/i.test(attrs)) return false;
+    return el.matches('[role="textbox"], [data-slate-editor="true"]') ||
+      el.hasAttribute('data-placeholder') || /(?:envoyer|send).*message|message\s+[@#]/i.test(attrs);
+  }
+
+  function findDiscordComposer() {
+    if (!IS_DISCORD()) return null;
+    const candidates = [...document.querySelectorAll('[role="textbox"], [contenteditable="true"], [data-slate-editor="true"]')]
+      .filter(el => isDiscordComposer(el) && visible(el));
+    candidates.sort((a, b) => {
+      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+      return (rb.bottom - ra.bottom) || (rb.width - ra.width);
+    });
+    return candidates[0] || null;
+  }
+
+  function normalizeMatch(s) {
+    return String(s || '').normalize('NFKC').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  }
+
+  function discordTargetFromGoal(goal) {
+    const m = /(?:envoie|envoyer|écris|ecris|écrire|poste|send|write)\s+(?:un\s+message\s+)?(?:à|a|to)\s*["'“]?(@?[\p{L}\p{N}_.-]+)/iu.exec(goal || '');
+    return m ? m[1].replace(/^@/, '').replace(/[.,;:!?]+$/, '') : '';
+  }
+
+  function activeComposerMatchesTarget(composer, target) {
+    if (!composer || !target) return false;
+    const needle = normalizeMatch(target);
+    const hay = normalizeMatch(discordComposerLabel(composer) + ' ' + document.title);
+    return !!needle && hay.includes(needle);
+  }
+
+  function isDiscordSearchLauncher(el) {
+    if (!IS_DISCORD() || !el) return false;
+    const target = el.closest?.('button, [role="button"]') || el;
+    const text = [target.getAttribute('aria-label'), target.getAttribute('title'), target.textContent].filter(Boolean).join(' ');
+    return /recherche|rechercher|search|lancer une conversation|start a conversation/i.test(text);
+  }
+
+  function isDiscordRecipientLink(el, target) {
+    if (!IS_DISCORD() || !el || !target) return false;
+    const a = el.closest?.('a[href], [role="link"]') || el;
+    const text = normalizeMatch([nameOf(a), a.getAttribute?.('aria-label'), a.getAttribute?.('title')].filter(Boolean).join(' '));
+    const needle = normalizeMatch(target);
+    return !!needle && text.includes(needle);
+  }
+
+  function discordLinkIsCurrent(el) {
+    const a = el?.closest?.('a[href]') || el;
+    if (!a?.href) return false;
+    try {
+      const u = new URL(a.href, location.href);
+      return u.origin === location.origin && u.pathname === location.pathname;
+    } catch { return false; }
   }
 
   function roleOf(el) {
+    if (isDiscordComposer(el)) return 'champ de message Discord';
     const tag = el.tagName.toLowerCase();
     const role = (el.getAttribute('role') || '').toLowerCase();
     if (role) return role;
@@ -319,6 +574,7 @@
   }
 
   function nameOf(el) {
+    if (isDiscordComposer(el)) return `SAISIR UN MESSAGE — ${discordComposerLabel(el)}`;
     const ae = el.getAttribute('aria-label');
     if (ae) return clip(ae, 70);
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
@@ -339,7 +595,8 @@
     const own = clip(el.textContent, 70);
     if (own) return own;
     if (el.title) return clip(el.title, 70);
-    if (el.tagName === 'IMG') return clip(el.getAttribute('alt') || '', 70);
+    const ph = el.getAttribute('placeholder') || el.getAttribute('data-placeholder');
+    if (ph) return clip(ph, 70);
     return '';
   }
 
@@ -355,8 +612,7 @@
 
   function collectContextText() {
     const parts = [];
-    const nodes = document.querySelectorAll('h1, h2, h3, p, li, th, caption');
-    for (const n of nodes) {
+    for (const n of document.querySelectorAll('h1, h2, h3, p, li, th, caption')) {
       if (parts.length > 40) break;
       if (!visible(n)) continue;
       if (n.closest(INTERACTIVE)) continue;
@@ -369,18 +625,28 @@
     return parts;
   }
 
+  function labelFor(i) {
+    let s = '';
+    i++;
+    while (i > 0) { i--; s = String.fromCharCode(65 + (i % 26)) + s; i = Math.floor(i / 26); }
+    return s;
+  }
+
   function snapshot() {
     state.gen++;
     state.labels.clear();
 
     const seen = new Set();
     const els = [];
+    const discordComposer = findDiscordComposer();
+    if (discordComposer) { seen.add(discordComposer); els.push(discordComposer); }
     for (const el of document.querySelectorAll(INTERACTIVE)) {
       if (els.length >= MAX_ELEMENTS) break;
       if (seen.has(el) || !visible(el)) continue;
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
       const r = el.getBoundingClientRect();
       if (r.bottom < 0 || r.top > innerHeight + 200) continue;
+      if (r.left >= vw()) continue;               // caché sous le panneau
       seen.add(el);
       els.push(el);
     }
@@ -388,18 +654,23 @@
       const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
       return (Math.floor(ra.top / 60) - Math.floor(rb.top / 60)) || (ra.left - rb.left);
     });
+    // Le champ de rédaction passe avant les boutons de navigation de la barre latérale.
+    if (discordComposer) {
+      const composerIndex = els.indexOf(discordComposer);
+      if (composerIndex > 0) els.unshift(els.splice(composerIndex, 1)[0]);
+    }
 
     const lines = [];
     let used = 0;
+    let hasOff = false;
     for (let i = 0; i < els.length; i++) {
       const el = els[i];
       const label = labelFor(i);
-      const role = roleOf(el);
       const name = nameOf(el);
-      let desc = `${label} = ${role}` + (name ? ` « ${name} »` : '');
+      let desc = `${label} = ${roleOf(el)}` + (name ? ` « ${name} »` : '');
       if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) desc += el.checked ? ' [coché]' : ' [non coché]';
       if (el instanceof HTMLSelectElement) desc += ` [${el.options.length} choix]`;
-      if (!inViewport(el)) desc += ' (hors écran, défilement nécessaire)';
+      if (!inViewport(el)) { desc += ' (hors écran, défilement nécessaire)'; hasOff = true; }
       const cost = desc.length + 1;
       if (used + cost > MAX_TEXT_CHARS) break;
       used += cost;
@@ -416,44 +687,47 @@
       ctx.push(t);
     }
 
-    const out = [
+    const composerLabel = discordComposer ? labelFor(els.indexOf(discordComposer)) : null;
+    const text = [
       `PAGE : ${clip(document.title, 100)}`,
       `URL : ${location.href.slice(0, 200)}`,
+      ...(discordComposer ? ['', `[DISCORD] Un champ de message est déjà ouvert (${composerLabel}). Écris directement dedans ; ne clique pas sur « Recherche ou lance une conversation » et ne reclique pas sur le correspondant.`] : []),
       '',
       '[CONTENU PRINCIPAL]',
       ...(ctx.length ? ctx : ['(vide)']),
       '',
-      '[ÉLÉMENTS INTERACTIFS — étag. = étiquette à utiliser dans tes actions]',
+      '[ÉLÉMENTS INTERACTIFS — la lettre = étiquette à utiliser dans tes actions]',
       ...(lines.length ? lines : ['(aucun élément interactif visible)'])
     ].join('\n');
 
-    return { gen: state.gen, text: out };
-  }
-
-  function labelFor(i) {
-    let s = '';
-    i++;
-    while (i > 0) { i--; s = String.fromCharCode(65 + (i % 26)) + s; i = Math.floor(i / 26); }
-    return s;
+    return { gen: state.gen, text, count: lines.length, hasOff, composerLabel };
   }
 
   // ---------- souris virtuelle ----------
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
   function ensureCursor() {
     if (state.cursor && state.cursor.isConnected) return state.cursor;
     const c = document.createElement('div');
-    c.id = 'horo-cursor';
     c.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;' +
-      'transition:transform 380ms cubic-bezier(.3,.7,.3,1),opacity .2s;opacity:0;will-change:transform;';
-    c.innerHTML =
-      '<svg width="22" height="22" viewBox="0 0 22 22">' +
-      '<path d="M4 2 L4 17 L8.2 13.4 L10.8 19.4 L13.4 18.2 L10.8 12.4 L16 12 Z" ' +
-      'fill="#5b3df5" stroke="#fff" stroke-width="1.4"/></svg>' +
-      '<div id="horo-cursor-label" style="position:absolute;left:14px;top:16px;background:#5b3df5;color:#fff;' +
-      'font:bold 11px/16px system-ui,sans-serif;padding:1px 6px;border-radius:8px;white-space:nowrap;display:none;"></div>';
+      'transition:transform ' + CURSOR_MS + 'ms cubic-bezier(.25,.8,.25,1),opacity .25s;opacity:0;will-change:transform;' +
+      'transform:translate(' + Math.round(vw() / 2) + 'px,' + Math.round(innerHeight / 2) + 'px);';
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('width', '24'); svg.setAttribute('height', '24'); svg.setAttribute('viewBox', '0 0 22 22');
+    svg.style.cssText = 'display:block;filter:drop-shadow(0 1px 2px rgba(0,0,0,.5));';
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', 'M4 2 L4 17 L8.2 13.4 L10.8 19.4 L13.4 18.2 L10.8 12.4 L16 12 Z');
+    p.setAttribute('fill', ACCENT); p.setAttribute('stroke', '#fff'); p.setAttribute('stroke-width', '1.4');
+    svg.append(p);
+    const lab = document.createElement('div');
+    lab.style.cssText = 'position:absolute;left:16px;top:18px;background:' + ACCENT + ';color:#0b1a2b;' +
+      'font:600 11px/16px system-ui,sans-serif;padding:1px 6px;border-radius:3px;white-space:nowrap;display:none;';
+    c.append(svg, lab);
     document.documentElement.appendChild(c);
     state.cursor = c;
-    state.cursorLabel = c.querySelector('#horo-cursor-label');
+    state.cursorLabel = lab;
+    c._pos = { x: Math.round(vw() / 2), y: Math.round(innerHeight / 2) };
     return c;
   }
 
@@ -463,37 +737,78 @@
     state.cursorLabel.style.display = txt ? 'block' : 'none';
   }
 
-  async function moveCursorTo(el) {
+  async function moveCursorXY(px, py) {
     const c = ensureCursor();
-    const r = el.getBoundingClientRect();
-    const x = Math.min(innerWidth - 4, Math.max(4, r.left + r.width / 2));
-    const y = Math.min(innerHeight - 4, Math.max(4, r.top + r.height / 2));
+    const x = Math.min(vw() - 6, Math.max(4, px));
+    const y = Math.min(innerHeight - 6, Math.max(4, py));
     c.style.opacity = '1';
+    c.getBoundingClientRect();              // force le calcul de style pour que la transition démarre
     c.style.transform = `translate(${x - 2}px, ${y - 2}px)`;
-    await sleep(CURSOR_MS);
+    c._pos = { x, y };
+    await sleep(CURSOR_MS + 40);
+  }
+
+  async function moveCursorTo(el) {
+    const r = el.getBoundingClientRect();
+    return moveCursorXY(r.left + r.width / 2, r.top + r.height / 2);
   }
 
   async function cursorClickFx() {
     const c = state.cursor;
-    if (!c) return;
+    if (!c || !c._pos) return;
     const ring = document.createElement('div');
-    const m = /translate\(([-\d.]+)px,\s*([-\d.]+)px\)/.exec(c.style.transform || '') || [0, '10', '10'];
-    ring.style.cssText = `position:fixed;left:${m[1]}px;top:${m[2]}px;width:14px;height:14px;margin:-7px 0 0 -7px;` +
-      'border:2px solid #5b3df5;border-radius:50%;z-index:2147483646;pointer-events:none;' +
-      'animation:horo-ripple .5s ease-out forwards;';
-    const st = document.createElement('style');
-    st.textContent = '@keyframes horo-ripple{from{transform:scale(.4);opacity:1}to{transform:scale(2.4);opacity:0}}';
-    document.documentElement.appendChild(st);
+    ring.style.cssText = `position:fixed;left:${c._pos.x}px;top:${c._pos.y}px;width:16px;height:16px;margin:-8px 0 0 -8px;` +
+      `border:2px solid ${ACCENT};border-radius:50%;z-index:2147483646;pointer-events:none;`;
     document.documentElement.appendChild(ring);
-    setTimeout(() => { ring.remove(); st.remove(); }, 550);
-    await sleep(120);
+    try {
+      ring.animate([{ transform: 'scale(.4)', opacity: 1 }, { transform: 'scale(2.6)', opacity: 0 }], { duration: 550, easing: 'ease-out' });
+    } catch {}
+    setTimeout(() => ring.remove(), 600);
+    await sleep(160);
+  }
+
+  // La souris reste affichée tant que Horde travaille (même pendant qu'il réfléchit).
+  function showCursor(txt) {
+    const c = ensureCursor();
+    setCursorText(txt);
+    c.style.opacity = '1';
+  }
+
+  function hideCursor() {
+    if (state.cursor) state.cursor.style.opacity = '0';
+  }
+
+  // Pages d'accroche « Continuer / Ouvrir dans le navigateur » : on clique nous-mêmes, sans passer par l'IA.
+  const INTERSTITIAL = /(ouvrir|continuer|poursuivre|open|continue)[^.]{0,30}(navigateur|browser)/i;
+
+  async function autoInterstitial() {
+    if (!task || (task.autoClicks || 0) >= 3) return false;
+    for (const el of document.querySelectorAll('a[href], button, [role="button"]')) {
+      if (!visible(el)) continue;
+      const t = (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!t || t.length > 60 || !INTERSTITIAL.test(t) || /télécharg|download/i.test(t)) continue;
+      task.autoClicks = (task.autoClicks || 0) + 1;
+      setCursorText('auto');
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      await sleep(80);
+      await moveCursorTo(el);
+      await cursorClickFx();
+      doClick(el);
+      task.actions++;
+      addMsg('act', `Auto : clic sur « ${clip(t, 40)} »`);
+      saveTask();
+      if (await followLinkIfStuck(el)) return true;
+      await sleep(1800);
+      return true;
+    }
+    return false;
   }
 
   // ---------- exécution des actions ----------
 
   function mouseEvents(el) {
     const r = el.getBoundingClientRect();
-    const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0 };
+    const opts = { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0 };
     for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove',
       'pointerdown', 'mousedown', 'focus', 'pointerup', 'mouseup']) {
       try { el.dispatchEvent(type.startsWith('pointer') ? new PointerEvent(type, opts) : new MouseEvent(type, opts)); } catch {}
@@ -502,8 +817,8 @@
 
   function verify(label, gen) {
     const rec = state.labels.get(label);
-    if (!rec) return { ok: false, err: `étiquette ${label} inexistante : utilise UNIQUEMENT une étiquette listée dans [ÉLÉMENTS INTERACTIFS] de la description` };
-    if (rec.gen !== gen) return { ok: false, err: `étiquette ${label} périmée : la description a changé, réobserve la nouvelle` };
+    if (!rec) return { ok: false, err: `étiquette ${label} inexistante : utilise UNIQUEMENT une lettre listée dans [ÉLÉMENTS INTERACTIFS]` };
+    if (rec.gen !== gen) return { ok: false, err: `étiquette ${label} périmée : la description a changé` };
     const el = rec.el;
     if (!el || !el.isConnected) return { ok: false, err: `l'élément ${label} a disparu (la page a changé)` };
     if (fingerprint(el) !== rec.fp) return { ok: false, err: `l'élément ${label} n'est plus le même (la page a changé)` };
@@ -511,16 +826,32 @@
     return { ok: true, el };
   }
 
+  let lastClickProceed = true;
+
   function doClick(el) {
-    el.scrollIntoView({ block: 'center', behavior: 'instant' });
     mouseEvents(el);
-    const tag = el.tagName;
-    if ((tag === 'INPUT' && ['checkbox', 'radio', 'submit', 'reset'].includes(el.type)) || tag === 'OPTION') {
+    // HTMLElement.click() déclenche le comportement d'activation natif (liens, boutons, React).
+    if (el && typeof el.click === 'function') {
       el.click();
+      lastClickProceed = true;
     } else {
-      el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window, button: 0 }));
+      lastClickProceed = el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
     }
     return 'cliqué';
+  }
+
+  // Si le clic sur un lien n'a pas changé de page (nouvel onglet refusé, lien bloqué...), on ouvre son adresse directement.
+  async function followLinkIfStuck(el) {
+    const a = el && el.closest ? el.closest('a[href]') : null;
+    if (!a || !/^https?:/i.test(a.href)) return false;
+    const before = location.href;
+    await sleep(1100);
+    if (navigating || location.href !== before) return false;
+    if (a.href.split('#')[0] === before.split('#')[0]) return false;
+    if (!(lastClickProceed || a.target === '_blank')) return false;
+    addMsg('act', `Le clic n'a pas changé de page : ouverture directe de ${clip(a.href, 80)}`);
+    go(a.href, [`OK : clic sur le lien, puis ouverture directe de ${a.href}`]);
+    return true;
   }
 
   function setNativeValue(el, value) {
@@ -530,22 +861,43 @@
     else el.value = value;
   }
 
+  function normalizedEditableText(el) {
+    return String(el?.innerText || el?.textContent || '').normalize('NFKC').replace(/[\u200b\uFEFF]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
   async function doType(el, text, append) {
+    if (!el) return { ok: false, err: 'aucun champ de saisie ciblé' };
     if (el instanceof HTMLInputElement && (el.type === 'password' || el.type === 'file')) {
       return { ok: false, err: el.type === 'password' ? 'interdit : champ mot de passe' : 'champ fichier non pris en charge' };
     }
-    el.scrollIntoView({ block: 'center', behavior: 'instant' });
     el.focus();
     if (el.isContentEditable) {
       const sel = window.getSelection();
-      sel.removeAllRanges();
       const range = document.createRange();
       range.selectNodeContents(el);
-      if (!append) { range.deleteContents(); }
-      else { range.collapse(false); }
+      if (append) range.collapse(false);
+      sel.removeAllRanges();
       sel.addRange(range);
-      document.execCommand('insertText', false, text);
-      return 'texte écrit (zone éditable)';
+
+      const expected = String(text || '').normalize('NFKC').replace(/[\u200b\uFEFF]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+      // 1) Essayer le collage : Discord/Slate peut traiter l'événement via son modèle interne.
+      try {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', text);
+        el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true, composed: true }));
+      } catch {}
+      await sleep(180);
+
+      // 2) Fallback d'édition natif du navigateur. On vérifie le DOM au lieu de déclarer
+      // une réussite simplement parce que l'événement a été envoyé.
+      if (expected && !normalizedEditableText(el).includes(expected)) {
+        try { document.execCommand('insertText', false, text); } catch {}
+        await sleep(180);
+      }
+      if (!expected || !normalizedEditableText(el).includes(expected)) {
+        return { ok: false, err: `le champ « ${clip(discordComposerLabel(el), 45)} » n'a pas accepté le texte ; aucune saisie confirmée` };
+      }
+      return 'texte écrit et vérifié dans la zone éditable';
     }
     if (el instanceof HTMLSelectElement) {
       const opt = [...el.options].find(o => clip(o.textContent, 60).toLowerCase() === text.toLowerCase())
@@ -559,13 +911,11 @@
     if (!(el instanceof HTMLInputElement) && !(el instanceof HTMLTextAreaElement)) {
       return { ok: false, err: 'cet élément ne peut pas recevoir de texte' };
     }
-    setNativeValue(el, append ? el.value + text : text);
+    const value = append ? el.value + text : text;
+    setNativeValue(el, value);
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
-    for (const ch of text.slice(-1)) {
-      el.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true }));
-      el.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true }));
-    }
+    if (el.value !== value) return { ok: false, err: 'le champ a refusé la saisie ; aucune saisie confirmée' };
     return `texte écrit dans « ${clip(nameOf(el) || 'champ', 30)} »`;
   }
 
@@ -576,18 +926,19 @@
     'gauche': 'ArrowLeft', 'left': 'ArrowLeft', 'droite': 'ArrowRight', 'right': 'ArrowRight',
     'espace': ' ', 'space': ' ', 'suppr': 'Delete', 'delete': 'Delete', 'retourarriere': 'Backspace', 'backspace': 'Backspace'
   };
+  const KEYCODES = { Enter: 13, Tab: 9, Escape: 27, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, ' ': 32, Delete: 46, Backspace: 8 };
 
   function doKey(el, name) {
     const key = KEYMAP[name.toLowerCase()] || name;
-    const target = el && el.isConnected ? el : document.activeElement;
-    const opts = { key, bubbles: true, cancelable: true };
-    target.dispatchEvent(new KeyboardEvent('keydown', opts));
+    const target = (el && el.isConnected) ? el : (IS_DISCORD() ? findDiscordComposer() : null) || document.activeElement || document.body;
+    const kc = KEYCODES[key] || 0;
+    const opts = { key, code: key === ' ' ? 'Space' : key, keyCode: kc, which: kc, bubbles: true, cancelable: true, composed: true };
+    const proceed = target.dispatchEvent(new KeyboardEvent('keydown', opts));
+    if (key === 'Enter') target.dispatchEvent(new KeyboardEvent('keypress', { ...opts, charCode: 13 }));
     target.dispatchEvent(new KeyboardEvent('keyup', opts));
-    if (key === 'Enter' && target instanceof HTMLInputElement && target.form && target.type !== 'textarea') {
-      if (typeof target.form.requestSubmit === 'function') target.form.requestSubmit();
-    }
-    if (key === 'Enter' && target instanceof HTMLTextAreaElement) {
-      document.execCommand('insertLineBreak');
+    if (key === 'Enter' && proceed) {
+      if (target instanceof HTMLInputElement && target.form && typeof target.form.requestSubmit === 'function') target.form.requestSubmit();
+      else if (target instanceof HTMLTextAreaElement) document.execCommand('insertLineBreak');
     }
     return `touche ${key} pressée`;
   }
@@ -606,208 +957,207 @@
       if (!v.ok) return v;
       el = v.el;
     }
+    if (type === 'click' && IS_DISCORD()) {
+      const composer = findDiscordComposer();
+      const target = discordTargetFromGoal(task?.goal || '');
+      if (composer && isDiscordSearchLauncher(el)) {
+        return { ok: false, err: 'le champ de rédaction Discord est déjà présent : utilise ECRIS sur son étiquette, ne clique pas sur la recherche' };
+      }
+      if (composer && isDiscordRecipientLink(el, target) &&
+          (activeComposerMatchesTarget(composer, target) || discordLinkIsCurrent(el))) {
+        return { ok: false, err: `la conversation avec ${target} est déjà ouverte : ne reclique pas sur le correspondant, écris directement dans le champ Discord` };
+      }
+    }
     try {
+      if (el) {
+        // on amène d'abord l'élément à l'écran, puis la souris le rejoint
+        el.scrollIntoView({ block: 'center', behavior: 'instant' });
+        await sleep(80);
+      }
       if (type === 'click') {
+        const nm = clip(nameOf(el), 40) || roleOf(el);
         setCursorText(label);
         await moveCursorTo(el);
         await cursorClickFx();
-        return { ok: true, msg: `${label} : ${doClick(el)}` };
+        doClick(el);
+        await followLinkIfStuck(el);
+        return { ok: true, msg: `Clic sur ${label} (${nm})` };
       }
       if (type === 'type') {
         setCursorText(label || '');
-        if (el) await moveCursorTo(el);
+        if (el) { await moveCursorTo(el); await cursorClickFx(); if (el.isContentEditable) doClick(el); }
         const r = await doType(el, text, append);
         if (typeof r === 'string') return { ok: true, msg: r };
         return r;
       }
-      if (type === 'key') return { ok: true, msg: doKey(el, key) };
-      if (type === 'scroll') return { ok: true, msg: await scrollPage(dir), scrolled: true };
+      if (type === 'key') {
+        const tgt = (el && el.isConnected) ? el : (IS_DISCORD() ? findDiscordComposer() : null) || document.activeElement;
+        const editable = !!(tgt && tgt.isContentEditable);
+        const before = editable ? normalizedEditableText(tgt) : '';
+        const isEnter = (KEYMAP[key.toLowerCase()] || key) === 'Enter';
+        const msg = doKey(tgt, key);
+        if (editable && isEnter && before) {
+          await sleep(900);
+          const stuck = () => tgt.isConnected && normalizedEditableText(tgt) === before;
+          if (stuck()) {
+            // 2e chance : le bouton d'envoi explicite de Discord, s'il existe.
+            const btn = [...document.querySelectorAll('button, [role="button"]')].find(b => {
+              const label = [b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ');
+              return /envoyer|send message|send/i.test(label) && visible(b) && !b.disabled;
+            });
+            if (btn) { doClick(btn); await sleep(900); }
+          }
+          if (stuck()) return { ok: false, err: "Entrée pressée, mais le texte est toujours dans le champ : l'envoi n'est pas confirmé" };
+        }
+        return { ok: true, msg };
+      }
+      if (type === 'scroll') {
+        setCursorText(dir === 'haut' ? 'défile ↑' : 'défile ↓');
+        await moveCursorXY(vw() / 2, innerHeight / 2);
+        return { ok: true, msg: await scrollPage(dir), scrolled: true };
+      }
       return { ok: false, err: `action inconnue : ${type}` };
     } catch (e) {
       return { ok: false, err: `erreur : ${e && e.message ? e.message : e}` };
     }
   }
 
-  // ---------- panneau (interface) ----------
+  // ---------- interface : vue scindée (page à gauche, Horde à droite) ----------
 
   GM_addStyle(`
-    #horde-panel, #horde-panel * { box-sizing: border-box; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
-    #horde-btn {
-      position: fixed; right: 16px; bottom: 16px; z-index: 2147483645;
-      width: 46px; height: 46px; border-radius: 50%; border: 0; cursor: pointer;
-      background: linear-gradient(120deg, #6d4aff, #8b5cf6); color: #fff; font-size: 20px;
-      box-shadow: 0 2px 14px rgba(109, 74, 255, 0.5);
-    }
-    #horde-btn:hover { filter: brightness(1.15); }
-    #horde-panel {
-      position: fixed; right: 16px; bottom: 70px; z-index: 2147483646;
-      width: 380px; max-width: calc(100vw - 24px); height: 520px; max-height: calc(100vh - 100px);
-      background: #14121d; color: #eae7f4; border: 1px solid #37305a; border-radius: 14px;
-      display: flex; flex-direction: column; overflow: hidden;
-      box-shadow: 0 8px 40px rgba(0, 0, 0, 0.55);
-    }
-    #horde-panel.hidden { display: none; }
-    .horde-head {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 9px 12px; background: linear-gradient(120deg, #2a1d5e, #1c1928);
-      border-bottom: 1px solid #37305a;
-    }
-    .horde-brand { display: flex; align-items: baseline; gap: 7px; }
-    .horde-brand .name { font-weight: 800; font-size: 14px; letter-spacing: 1px; }
-    .horde-brand .sub { color: #9d97b5; font-size: 10px; }
-    .horde-head button {
-      background: #262238; color: #eae7f4; border: 1px solid #3d3760; border-radius: 7px;
-      width: 26px; height: 26px; cursor: pointer; font-size: 12px;
-    }
-    .horde-head button:hover { border-color: #8f75ff; }
-    .horde-log { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 7px; }
-    .horde-msg { border-radius: 11px; padding: 7px 10px; max-width: 92%; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.45; }
-    .horde-msg.user { align-self: flex-end; background: linear-gradient(120deg, #6d4aff, #7c3aed); color: #fff; border-bottom-right-radius: 4px; }
-    .horde-msg.ai { align-self: flex-start; background: #1c1928; border: 1px solid #332e4a; border-bottom-left-radius: 4px; }
-    .horde-msg.act { align-self: flex-start; background: #14231c; color: #34d399; border: 1px solid #1e3a2c; font-family: ui-monospace, monospace; font-size: 11px; padding: 3px 9px; }
-    .horde-msg.warn { align-self: stretch; background: #3a3010; color: #fbbf24; font-size: 11px; }
-    .horde-msg.error { align-self: stretch; background: #3d1414; color: #f87171; font-size: 11px; }
-    .horde-msg.done { align-self: stretch; background: linear-gradient(120deg, #10331f, #14532d); color: #34d399; font-weight: 600; }
-    .horde-status { padding: 4px 12px; color: #9d97b5; font-size: 11px; }
-    .horde-status.run { color: #8f75ff; }
-    .horde-status.think { color: #fbbf24; }
-    .horde-status.done { color: #34d399; }
-    .horde-status.error, .horde-status.stopped { color: #f87171; }
-    .horde-foot { border-top: 1px solid #332e4a; background: #1c1928; padding: 8px 10px; display: flex; gap: 7px; align-items: flex-end; }
-    #horde-in {
-      flex: 1; background: #262238; color: #eae7f4; border: 1px solid #3d3760; border-radius: 9px;
-      padding: 8px 9px; resize: none; font: 12px/1.4 inherit; color-scheme: dark;
-    }
-    #horde-in:focus { outline: 1px solid #8f75ff; }
-    .horde-foot button { width: 34px; height: 34px; border: 0; border-radius: 9px; cursor: pointer; color: #fff; font-size: 13px; }
-    #horde-send { background: linear-gradient(120deg, #6d4aff, #7c3aed); box-shadow: 0 0 8px rgba(109, 74, 255, 0.35); }
-    #horde-send.hidden, #horde-stop.hidden { display: none; }
-    #horde-stop { background: #7f1d1d; }
-    #horde-settings {
-      padding: 9px 12px; background: #1c1928; border-bottom: 1px solid #332e4a;
-      display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: #9d97b5;
-    }
-    #horde-settings.hidden { display: none; }
-    #horde-settings select, #horde-settings input {
-      background: #262238; color: #eae7f4; border: 1px solid #3d3760; border-radius: 7px;
-      padding: 5px 7px; font-size: 11px; color-scheme: dark;
-    }
-    #horde-settings button {
-      background: linear-gradient(120deg, #6d4aff, #8b5cf6); color: #fff; border: 0;
-      border-radius: 7px; padding: 6px; cursor: pointer; font-weight: 700;
-    }
+    html.horde-open { width: calc(100vw - var(--horde-w, 400px)) !important; }
   `);
 
-  let ui = null;
+  const PANEL_CSS = `
+    :host { all: initial; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    .root { font: 13px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #e4e4e7; }
+    button, textarea, select, input { font: inherit; color: inherit; }
+    .hidden { display: none !important; }
 
-  function buildUI() {
-    if (ui) return ui;
+    .fab {
+      position: fixed; right: 18px; bottom: 18px; width: 50px; height: 50px; padding: 0;
+      border-radius: 50%; border: 1px solid #3a3a42; background: #17171a; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; overflow: hidden;
+      box-shadow: 0 2px 10px rgba(0,0,0,.45);
+    }
+    .fab:hover { border-color: ${ACCENT}; }
+    .fab-h { font: 700 20px/1 system-ui, sans-serif; color: #e4e4e7; }
+    .fab-img { width: 100%; height: 100%; object-fit: contain; display: none; }
+    .fab.has-logo .fab-img { display: block; }
+    .fab.has-logo .fab-h { display: none; }
 
-    const btn = document.createElement('button');
-    btn.id = 'horde-btn';
-    btn.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" style="display:block;margin:auto;pointer-events:none;">' +
-      '<path d="M4 3 L4 12 Q4 17 8 19 L6 22 L9 22 L11 19.6 Q12 19.8 13 19.6 L15 22 L18 22 L16 19 Q20 17 20 12 L20 3 L16.5 6.5 L7.5 6.5 Z" fill="currentColor"/></svg>';
-    btn.title = 'ChromHorde';
-    document.documentElement.appendChild(btn);
+    .panel {
+      position: fixed; top: 0; right: 0; bottom: 0; width: var(--w, 400px);
+      background: #17171a; border-left: 1px solid #34343b;
+      display: flex; flex-direction: column;
+    }
+    .grip { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: ew-resize; z-index: 2; }
+    .grip:hover, .grip.drag { background: ${ACCENT}55; }
 
-    const panel = document.createElement('div');
-    panel.id = 'horde-panel';
-    panel.className = 'hidden';
-    panel.innerHTML = `
-      <div class="horde-head">
-        <div class="horde-brand"><span class="name">Horde</span><span class="sub">---</span></div>
-        <div style="display:flex;gap:5px;">
-          <button id="horde-clear" title="Nouvelle tâche">✚</button>
-          <button id="horde-gear" title="Réglages">⚙</button>
-          <button id="horde-close" title="Fermer">✕</button>
-        </div>
-      </div>
-      <div id="horde-settings" class="hidden">
-        <label>Modèle AI Horde</label>
-        <select id="horde-model"></select>
-        <label>Clé API Horde (vide = clé anonyme)</label>
-        <input id="horde-key" type="password" placeholder="0000000000" autocomplete="off" />
-        <button id="horde-save">Enregistrer</button>
-      </div>
-      <div class="horde-log" id="horde-log"></div>
-      <div class="horde-status" id="horde-status">Prêt. Horde agit dans cet onglet ; il reprend sa tâche après chaque navigation.</div>
-      <div class="horde-foot">
-        <textarea id="horde-in" rows="2" placeholder="Ex : ouvre google.com, cherche un vol Paris–Rome en mai et garde le moins cher ouvert"></textarea>
-        <button id="horde-send" title="Lancer Horde">▶</button>
-        <button id="horde-stop" title="Arrêter Horde" class="hidden">■</button>
-      </div>
-    `;
-    document.documentElement.appendChild(panel);
+    .head { padding: 10px 12px 8px; border-bottom: 1px solid #2b2b31; }
+    .head .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .title { font-weight: 600; font-size: 14px; letter-spacing: .02em; }
+    .tools { display: flex; gap: 4px; }
+    .status { display: flex; align-items: center; gap: 7px; margin-top: 4px; color: #8b8b95; font-size: 12px; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #55555e; flex: none; }
+    .dot.run, .dot.think { background: ${ACCENT}; animation: pulse 1.1s infinite; }
+    .dot.think, .dot.pause { background: #d9a441; }
+    .dot.done { background: #6fbf73; }
+    .dot.error, .dot.stopped { background: #e06c6c; }
+    @keyframes pulse { 50% { opacity: .3; } }
 
-    ui = { btn, panel, log: panel.querySelector('#horde-log'), status: panel.querySelector('#horde-status'),
-      in: panel.querySelector('#horde-in'), send: panel.querySelector('#horde-send'), stop: panel.querySelector('#horde-stop'),
-      settings: panel.querySelector('#horde-settings'), model: panel.querySelector('#horde-model'), key: panel.querySelector('#horde-key') };
+    .btn { background: transparent; border: 1px solid #3a3a42; border-radius: 4px; padding: 3px 9px; font-size: 12px; color: #c4c4cc; cursor: pointer; }
+    .btn:hover { background: #26262b; color: #fff; }
+    .btn.primary { background: ${ACCENT}; border-color: ${ACCENT}; color: #0b1a2b; font-weight: 600; }
+    .btn.primary:hover { filter: brightness(1.1); }
+    .btn.danger { border-color: #8a3b3b; color: #e8a0a0; }
 
-    btn.addEventListener('click', () => panel.classList.toggle('hidden'));
-    panel.querySelector('#horde-close').addEventListener('click', () => panel.classList.add('hidden'));
-    panel.querySelector('#horde-clear').addEventListener('click', () => { clearTask(); ui.log.innerHTML = ''; setStatus('idle'); });
-    panel.querySelector('#horde-gear').addEventListener('click', async () => {
-      ui.settings.classList.toggle('hidden');
-      if (!ui.settings.classList.contains('hidden') && !ui.model.options.length) {
-        const models = await listModels();
-        ui.model.innerHTML = '';
-        for (const m of models) {
-          const o = document.createElement('option');
-          o.value = m;
-          o.textContent = m.split('/').pop();
-          ui.model.appendChild(o);
-        }
-        ui.model.value = settings.model;
-      }
-    });
-    panel.querySelector('#horde-save').addEventListener('click', () => {
-      settings.model = ui.model.value || settings.model;
-      if (ui.key.value.trim()) settings.key = ui.key.value.trim();
-      GM_setValue('hordeModel', settings.model);
-      GM_setValue('hordeKey', settings.key);
-      ui.key.value = '';
-      ui.key.placeholder = settings.key === ANON_KEY ? '0000000000 (anonyme)' : 'clé enregistrée';
-      addMsg('done', 'Réglages enregistrés.');
-      ui.settings.classList.add('hidden');
-    });
+    .settings { padding: 10px 12px; border-bottom: 1px solid #2b2b31; background: #1b1b1f; display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #8b8b95; }
+    .settings select, .settings input, .settings textarea { background: #232328; border: 1px solid #3a3a42; border-radius: 4px; padding: 5px 7px; }
+    .settings textarea { resize: vertical; font: 11px/1.4 ui-monospace, Consolas, monospace; }
 
-    ui.send.addEventListener('click', send);
-    ui.in.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
-    });
-    ui.stop.addEventListener('click', () => {
-      if (task) { task.running = false; saveTask(); }
-      addMsg('warn', 'Arrêt demandé.');
-      setStatus('stopped');
-      refreshButtons();
-    });
+    .log { flex: 1; overflow-y: auto; padding: 6px 0; }
+    .empty { padding: 18px 14px; color: #6f6f79; font-size: 12px; }
+    .entry { padding: 6px 12px 6px 10px; border-left: 2px solid transparent; }
+    .entry .who { font-size: 10px; text-transform: uppercase; letter-spacing: .07em; color: #6f6f79; margin-bottom: 1px; }
+    .entry .txt { white-space: pre-wrap; word-break: break-word; }
+    .entry.user { border-left-color: ${ACCENT}; background: #1b1b1f; }
+    .entry.user .who { color: ${ACCENT}; }
+    .entry.act .txt { font: 12px ui-monospace, "Cascadia Mono", Consolas, monospace; color: #8fc995; }
+    .entry.warn { border-left-color: #d9a441; } .entry.warn .txt { color: #d9a441; }
+    .entry.error { border-left-color: #e06c6c; } .entry.error .txt { color: #e88; }
+    .entry.done { border-left-color: #6fbf73; } .entry.done .txt { color: #8fc995; font-weight: 600; }
+    .entry.page .who, .entry.page summary { color: #6f6f79; }
+    details summary { cursor: pointer; font-size: 12px; color: #9a9aa5; }
+    details summary:hover { color: #fff; }
+    details pre { margin-top: 4px; white-space: pre-wrap; word-break: break-word; font: 11px/1.4 ui-monospace, Consolas, monospace; color: #8b8b95; max-height: 220px; overflow: auto; background: #101013; padding: 6px 8px; border-radius: 4px; }
 
-    return ui;
+    .foot { border-top: 1px solid #2b2b31; padding: 10px 12px; display: flex; gap: 8px; align-items: flex-end; background: #1b1b1f; }
+    .foot textarea { flex: 1; resize: none; background: #232328; border: 1px solid #3a3a42; border-radius: 4px; padding: 7px 8px; min-height: 54px; color-scheme: dark; }
+    .foot textarea:focus { outline: 1px solid ${ACCENT}; border-color: ${ACCENT}; }
+    .foot .btn { padding: 7px 12px; }
+  `;
+
+  function applyCss(root) {
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(PANEL_CSS);
+      root.adoptedStyleSheets = [sheet];
+      if (root.adoptedStyleSheets.length) return;
+    } catch {}
+    const st = document.createElement('style');
+    st.textContent = PANEL_CSS;
+    root.appendChild(st);
   }
 
-  function addMsg(kind, text) {
+  const WHO = { user: 'Vous', ai: 'Horde', act: 'Action', warn: 'Attention', error: 'Erreur', done: 'Terminé', page: 'Page vue par Horde' };
+
+  function entryEl(e) {
+    const d = h('div', { class: 'entry ' + e.kind });
+    d.append(h('div', { class: 'who', text: WHO[e.kind] || e.kind }));
+    if (e.detail) d.append(h('details', {}, h('summary', { text: e.text }), h('pre', { text: e.detail })));
+    else d.append(h('div', { class: 'txt', text: e.text }));
+    return d;
+  }
+
+  function renderLog() {
+    if (!ui) return;
+    ui.log.textContent = '';
+    if (!logStore.length) {
+      ui.log.append(h('div', { class: 'empty', text: 'Décris une tâche en bas. Horde agit dans cet onglet et conserve le contexte entre les demandes. « Nouvelle » efface l\'historique.' }));
+      return;
+    }
+    for (const e of logStore) ui.log.append(entryEl(e));
+    ui.log.scrollTop = ui.log.scrollHeight;
+  }
+
+  function addMsg(kind, text, detail) {
     const u = buildUI();
-    const d = document.createElement('div');
-    d.className = 'horde-msg ' + kind;
-    d.textContent = text;
-    u.log.appendChild(d);
+    const e = { kind, text: String(text), detail: detail ? String(detail).slice(0, 2500) : '' };
+    logStore.push(e);
+    if (logStore.length > 80) logStore = logStore.slice(-80);
+    try { GM_setValue(LOG_KEY, logStore); } catch {}
+    if (logStore.length === 1) u.log.textContent = '';
+    u.log.append(entryEl(e));
     u.log.scrollTop = u.log.scrollHeight;
   }
 
   const STATUS_TEXT = {
-    idle: 'Prêt. Horde agit dans cet onglet.',
-    run: (n) => `Horde agit… (étape ${n})`,
-    think: (n) => `Horde réfléchit… (étape ${n})`,
-    done: 'Tâche terminée ✔',
-    stopped: 'Arrêté.',
-    error: 'Une erreur est survenue — voir le journal.'
+    idle: 'Prêt',
+    run: (n) => `Action en cours (étape ${n})`,
+    think: (n) => `Réflexion… (étape ${n})`,
+    pause: 'En pause — reprise possible',
+    done: 'Tâche terminée',
+    stopped: 'Arrêté',
+    error: 'Erreur — voir le journal'
   };
 
   function setStatus(status, step) {
     const u = buildUI();
-    u.status.className = 'horde-status ' + status;
+    u.dot.className = 'dot ' + status;
     const t = STATUS_TEXT[status];
-    u.status.textContent = typeof t === 'function' ? t(step || 1) : (t || '');
+    u.stext.textContent = typeof t === 'function' ? t(step || 1) : (t || '');
   }
 
   function refreshButtons() {
@@ -815,116 +1165,506 @@
     const busy = !!(task && task.running);
     u.stop.classList.toggle('hidden', !busy);
     u.send.classList.toggle('hidden', busy);
+    u.continue.classList.toggle('hidden', !(task && task.paused && !busy));
+    if (!busy) hideCursor();
   }
 
-  async function send() {
+  function applyOpen() {
+    if (!ui) return;
+    ui.panel.classList.toggle('hidden', !isOpen);
+    ui.tab.classList.toggle('hidden', isOpen);
+    ui.wrap.style.setProperty('--w', panelW + 'px');
+    const de = document.documentElement;
+    de.classList.toggle('horde-open', isOpen);
+    de.style.setProperty('--horde-w', panelW + 'px');
+  }
+
+  function setOpen(v) {
+    isOpen = !!v;
+    applyOpen();
+    if (isOpen && ui) { ui.log.scrollTop = ui.log.scrollHeight; }
+  }
+
+  function buildUI() {
+    if (ui && ui.host.isConnected) return ui;
+
+    const host = h('div', { id: 'horde-root' });
+    host.style.cssText = 'all:initial;position:fixed;top:0;left:0;width:0;height:0;z-index:2147483646;';
+    const root = host.attachShadow({ mode: 'open' });
+    applyCss(root);
+
+    const wrap = h('div', { class: 'root' });
+    const logoImg = h('img', { class: 'fab-img', alt: 'Horde' });
+    const tab = h('button', { class: 'fab', title: 'Ouvrir Horde' }, h('span', { class: 'fab-h', text: 'H' }), logoImg);
+    logoImg.addEventListener('load', () => tab.classList.add('has-logo'));
+    loadLogo((uri) => { logoImg.src = uri; });
+
+    const dot = h('span', { class: 'dot' });
+    const stext = h('span', { text: STATUS_TEXT.idle });
+    const bNew = h('button', { class: 'btn', title: 'Efface le journal et la tâche', text: 'Nouvelle' });
+    const bSet = h('button', { class: 'btn', text: 'Réglages' });
+    const bClose = h('button', { class: 'btn', text: 'Fermer' });
+    const head = h('div', { class: 'head' },
+      h('div', { class: 'row' }, h('span', { class: 'title', text: 'Horde' }), h('div', { class: 'tools' }, bNew, bSet, bClose)),
+      h('div', { class: 'status' }, dot, stext));
+
+    const model = h('select');
+    const key = h('input', { type: 'password', placeholder: '0000000000 (anonyme)', autocomplete: 'off' });
+    const sc = h('textarea', { rows: '3', placeholder: 'discord = https://discord.com/channels/@me/123...' });
+    sc.value = settings.shortcuts || '';
+    const bSave = h('button', { class: 'btn primary', text: 'Enregistrer' });
+    const settingsEl = h('div', { class: 'settings hidden' },
+      h('label', { text: 'Modèle AI Horde' }), model,
+      h('label', { text: 'Clé API Horde (vide = anonyme)' }), key,
+      h('label', { text: 'Raccourcis : nom = URL (un par ligne). « ouvre discord » ouvrira l\'URL exacte.' }), sc,
+      bSave);
+
+    const log = h('div', { class: 'log' });
+    const input = h('textarea', { rows: '2', placeholder: 'Nouvelle instruction ou suite de la conversation…' });
+    const send = h('button', { class: 'btn primary', text: 'Lancer' });
+    const cont = h('button', { class: 'btn hidden', text: 'Continuer', title: 'Reprendre la tâche avec son historique' });
+    const stop = h('button', { class: 'btn danger hidden', text: 'Arrêter' });
+    const foot = h('div', { class: 'foot' }, input, send, cont, stop);
+
+    const grip = h('div', { class: 'grip', title: 'Glisser pour redimensionner' });
+    const panel = h('div', { class: 'panel hidden' }, grip, head, settingsEl, log, foot);
+
+    wrap.append(tab, panel);
+    root.append(wrap);
+    document.documentElement.appendChild(host);
+
+    ui = { host, wrap, tab, panel, log, dot, stext, send, continue: cont, stop, input, settings: settingsEl, model, key };
+
+    // --- événements ---
+    tab.addEventListener('click', () => setOpen(true));
+    bClose.addEventListener('click', () => setOpen(false));
+    bNew.addEventListener('click', () => {
+      if (task) task.running = false;
+      clearTask();
+      logStore = [];
+      GM_deleteValue(LOG_KEY);
+      renderLog();
+      setStatus('idle');
+      refreshButtons();
+    });
+    bSet.addEventListener('click', async () => {
+      settingsEl.classList.toggle('hidden');
+      if (!settingsEl.classList.contains('hidden') && !model.options.length) {
+        const models = await listModels();
+        for (const m of models) model.append(h('option', { value: m, text: m.split('/').pop() }));
+        model.value = settings.model;
+      }
+    });
+    bSave.addEventListener('click', () => {
+      settings.model = model.value || settings.model;
+      if (key.value.trim()) settings.key = key.value.trim();
+      settings.shortcuts = sc.value;
+      GM_setValue('hordeShortcuts', settings.shortcuts);
+      GM_setValue('hordeModel', settings.model);
+      GM_setValue('hordeKey', settings.key);
+      key.value = '';
+      key.placeholder = settings.key === ANON_KEY ? '0000000000 (anonyme)' : 'clé enregistrée';
+      addMsg('done', 'Réglages enregistrés.');
+      settingsEl.classList.add('hidden');
+    });
+    send.addEventListener('click', sendTask);
+    cont.addEventListener('click', () => resumePausedTask(false));
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendTask(); }
+    });
+    input.addEventListener('keyup', (e) => e.stopPropagation());
+    input.addEventListener('keypress', (e) => e.stopPropagation());
+    stop.addEventListener('click', () => {
+      if (task) {
+        task.running = false;
+        task.paused = true;
+        task.resumeAt = 0;
+        task.pauseReason = 'arrêt demandé par l’utilisateur';
+        task.step = 0;
+        saveTask();
+      }
+      addMsg('warn', 'Arrêt demandé. Le contexte est conservé ; « Continuer » reprend cette tâche.');
+      setStatus('stopped');
+      refreshButtons();
+    });
+
+    // redimensionnement par la poignée de gauche
+    grip.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      grip.setPointerCapture(e.pointerId);
+      grip.classList.add('drag');
+      const move = (ev) => {
+        panelW = Math.round(Math.min(Math.max(300, innerWidth - ev.clientX), innerWidth * 0.65));
+        applyOpen();
+      };
+      const up = () => {
+        grip.classList.remove('drag');
+        grip.removeEventListener('pointermove', move);
+        grip.removeEventListener('pointerup', up);
+        GM_setValue('hordeWidth', panelW);
+      };
+      grip.addEventListener('pointermove', move);
+      grip.addEventListener('pointerup', up);
+    });
+
+    renderLog();
+    applyOpen();
+    refreshButtons();
+    return ui;
+  }
+
+  // ---------- lancement d'une tâche ----------
+
+  async function sendTask() {
     const u = buildUI();
-    const text = u.in.value.trim();
+    const text = u.input.value.trim();
     if (!text) return;
-    if (task && task.running) { addMsg('warn', 'Horde travaille déjà — arrête-le d\'abord (■).'); return; }
-    u.in.value = '';
+    if (task && task.running) { addMsg('warn', "Horde travaille déjà — arrête-le d'abord."); return; }
+    if (resumeTimer) clearTimeout(resumeTimer);
+    resumeTimer = 0;
+
+    const previousHistory = task && Array.isArray(task.history) ? task.history.slice(-8) : [];
+    const continuingContext = previousHistory.length > 0;
+    u.input.value = '';
     addMsg('user', text);
-    task = { running: true, goal: text, history: [], pending: '', step: 0, log: [] };
+    if (continuingContext) addMsg('warn', 'Contexte précédent conservé. Utilise « Nouvelle » pour repartir sans historique.');
+    task = {
+      running: true, paused: false, completed: false, resumeAt: 0, pauseReason: '',
+      goal: text, history: previousHistory, pending: '', step: 0, actions: 0,
+      finRejects: 0, autoClicks: 0, typed: 0
+    };
+    navigating = false;
     saveTask();
     refreshButtons();
-    runLoop().catch(e => { addMsg('error', `Erreur interne : ${e.message}`); setStatus('error'); task && (task.running = false); saveTask(); refreshButtons(); });
+    runLoop().catch(failLoop);
+  }
+
+  function failLoop(e) {
+    addMsg('error', `Erreur interne : ${e && e.message ? e.message : e}`);
+    if (task) {
+      task.running = false;
+      task.paused = true;
+      task.resumeAt = 0;
+      task.pauseReason = e && e.message ? e.message : 'erreur interne';
+      task.step = 0;
+      saveTask();
+    }
+    setStatus('pause');
+    refreshButtons();
+  }
+
+  function go(url, results) {
+    task.actions++;
+    task.pending = 'RÉSULTAT DE TES ACTIONS :\n' + (results || []).join('\n') +
+      '\n(la nouvelle page se charge ; ta tâche reprend automatiquement dessus)';
+    navigating = true;
+    saveTask(Date.now());
+    location.assign(url);
   }
 
   // ---------- boucle de l'agent ----------
 
-  async function runLoop() {
+  // Les SPA (Discord...) mettent plusieurs secondes à afficher leur interface : on attend qu'elle apparaisse.
+  async function snapshotWhenReady() {
+    let snap = snapshot();
+    let waited = false;
+    let waitedMs = 0;
+    const isTargetDmRoute = () => IS_DISCORD() && WRITE_RE.test(task?.goal || '') && /^\/channels\/@me\/\d+(?:\/|$)/.test(location.pathname);
+    while (task && task.running && !navigating) {
+      const pageEmpty = snap.count === 0 && waitedMs < 15000;
+      // Sur un DM déjà ouvert, Discord peut afficher la barre latérale avant le champ de rédaction.
+      // Attendre brièvement ce champ évite de cliquer inutilement sur le contact ou sur la recherche.
+      const composerStillLoading = isTargetDmRoute() && !findDiscordComposer() && waitedMs < 6000;
+      if (!pageEmpty && !composerStillLoading) break;
+      waited = true;
+      await sleep(600);
+      waitedMs += 600;
+      snap = snapshot();
+    }
+    if (waited && snap.count > 0) { await sleep(500); snap = snapshot(); }
+    return snap;
+  }
+
+  function parseFrenchResumeAt(text) {
+    const re = /\ble\s+(\d{1,2})\s+(janv(?:ier)?|févr(?:ier)?|fevr(?:ier)?|mars|avr(?:il)?|mai|juin|juil(?:let)?|août|aout|sept?(?:embre)?|oct(?:obre)?|nov(?:embre)?|déc(?:embre)?|dec(?:embre)?)(?:\.)?\s*(\d{4})?\s+(?:à|a)\s*(\d{1,2})[:h](\d{2})/i;
+    const m = re.exec(String(text || ''));
+    if (!m) return 0;
+    const monthKey = m[2].normalize('NFD').replace(/[\u0300-\u036f]/g, '').slice(0, 3).toLowerCase();
+    const months = { jan: 0, fev: 1, mar: 2, avr: 3, mai: 4, jun: 5, jui: 6, aou: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+    if (!(monthKey in months)) return 0;
+    const now = new Date();
+    const year = Number(m[3]) || now.getFullYear();
+    const at = new Date(year, months[monthKey], Number(m[1]), Number(m[4]), Number(m[5]), 0, 0).getTime();
+    return at;
+  }
+
+  function detectQuotaPause() {
+    const pageText = document.body?.innerText || '';
+    const match = /en pause[\s\S]{0,450}?utilisation gratuite[\s\S]{0,350}/i.exec(pageText);
+    if (!match) return null;
+    const notice = clip(match[0], 350);
+    const resumeAt = parseFrenchResumeAt(match[0]);
+    // Un avis ancien qui reste dans l'historique après l'heure annoncée est ignoré.
+    if (resumeAt && (resumeAt <= Date.now() + 15000 || resumeAt > Date.now() + 7 * 24 * 60 * 60 * 1000)) return null;
+    return { notice, resumeAt };
+  }
+
+  function scheduleTaskResume(at) {
+    if (resumeTimer) clearTimeout(resumeTimer);
+    if (!task || !task.paused || !at) return;
+    const delay = Math.max(1000, Math.min(at - Date.now(), 2147000000));
+    resumeTimer = setTimeout(() => {
+      resumeTimer = 0;
+      if (!task || !task.paused || task.running) return;
+      if (task.resumeAt && Date.now() < task.resumeAt) { scheduleTaskResume(task.resumeAt); return; }
+      resumePausedTask(true);
+    }, delay);
+  }
+
+  function pauseTask(reason, resumeAt = 0) {
     if (!task) return;
-    while (task.running && task.step < MAX_STEPS) {
+    task.running = false;
+    task.paused = true;
+    task.completed = false;
+    task.resumeAt = Number(resumeAt) || 0;
+    task.pauseReason = String(reason || 'pause').slice(0, 500);
+    task.step = 0;
+    saveTask();
+    if (task.resumeAt > Date.now()) {
+      const when = new Date(task.resumeAt).toLocaleString('fr-BE', { dateStyle: 'medium', timeStyle: 'short' });
+      addMsg('warn', `En pause : ${clip(task.pauseReason, 180)} Reprise automatique prévue le ${when}.`);
+      scheduleTaskResume(task.resumeAt);
+    } else {
+      addMsg('warn', `En pause : ${clip(task.pauseReason, 220)} Clique sur « Continuer » pour reprendre avec l'historique conservé.`);
+    }
+    setStatus('pause');
+    refreshButtons();
+  }
+
+  function resumePausedTask(automatic = false) {
+    if (!task || task.running || !task.paused) return;
+    if (task.resumeAt && Date.now() < task.resumeAt) {
+      const when = new Date(task.resumeAt).toLocaleString('fr-BE', { dateStyle: 'medium', timeStyle: 'short' });
+      addMsg('warn', `Reprise pas encore disponible : attends le ${when}.`);
+      scheduleTaskResume(task.resumeAt);
+      return;
+    }
+    if (resumeTimer) clearTimeout(resumeTimer);
+    resumeTimer = 0;
+    task.running = true;
+    task.paused = false;
+    task.completed = false;
+    task.resumeAt = 0;
+    task.step = 0;
+    task.pending = [task.pending, 'CONTINUITÉ : reprends la tâche à partir de la page actuelle et de l’historique. Ne répète pas les actions déjà confirmées ; vérifie d’abord ce qui a réellement été fait.'].filter(Boolean).join('\n');
+    navigating = false;
+    saveTask();
+    addMsg('warn', automatic ? 'Reprise automatique de la tâche.' : 'Reprise de la tâche avec son historique.');
+    setStatus('run', 1);
+    refreshButtons();
+    showCursor('reprise…');
+    runLoop().catch(failLoop);
+  }
+
+  async function runLoop() {
+    // Départ direct : si la tâche cite une URL ou un raccourci, on y va sans demander à l'IA.
+    if (task && task.running && task.step === 0 && task.actions === 0) {
+      const target = guessUrlFromGoal(task.goal);
+      if (target && !alreadyThere(target)) {
+        addMsg('act', `Ouverture directe : ${target}`);
+        go(target, [`OK : navigation directe vers ${target} (faite par le script)`]);
+        return;
+      }
+    }
+
+    while (task && task.running && task.step < MAX_STEPS) {
+      if (navigating) return;
       task.step++;
-      setStatus('run', task.step);
+      setStatus('think', task.step);
       saveTask();
 
-      const snap = snapshot();
-
-      if (task.pending) {
-        task.history.push({ role: 'user', content: task.pending + '\n\nNOUVELLE DESCRIPTION DE LA PAGE :\n' + snap.text });
-        task.pending = '';
-      } else {
-        task.history.push({ role: 'user', content: task.goal + '\n\nDESCRIPTION DE LA PAGE :\n' + snap.text });
+      showCursor('réfléchit…');
+      if (await autoInterstitial()) { if (navigating) return; }
+      if (!task || !task.running) return;
+      const earlyQuotaNotice = detectQuotaPause();
+      if (earlyQuotaNotice) {
+        pauseTask(earlyQuotaNotice.notice, earlyQuotaNotice.resumeAt);
+        return;
       }
+
+      const snap = await snapshotWhenReady();
+      if (!task || !task.running || navigating) return;
+      const quotaNotice = detectQuotaPause();
+      if (quotaNotice) {
+        pauseTask(quotaNotice.notice, quotaNotice.resumeAt);
+        return;
+      }
+      if (snap.count === 0 && emptyWaits < 3) {
+        emptyWaits++;
+        addMsg('warn', "La page est encore vide (chargement) : j'attends avant de réessayer.");
+        await sleep(4000);
+        task.step--;
+        continue;
+      }
+      addMsg('page', `Page vue : ${clip(document.title, 40) || location.hostname} — ${snap.count} éléments`, snap.text);
+
+      const userMsg = `TÂCHE : ${task.goal}\nACTIONS EXÉCUTÉES JUSQU'ICI : ${task.actions}\n` +
+        (task.pending ? `\n${task.pending}\n` : '') +
+        `\nDESCRIPTION ACTUELLE DE LA PAGE :\n${snap.text}`;
+      task.pending = '';
+      task.history.push({ role: 'user', content: userMsg });
 
       let text;
       try {
-        setStatus('think', task.step);
-        text = await hordeChat(settings.model, [{ role: 'system', content: systemPrompt() }, ...fitHistory(task.history)], settings.key);
+        text = await hordeChat(settings.model, [{ role: 'system', content: systemPrompt() }, ...fitHistory(stripOld(task.history))], settings.key);
       } catch (e) {
         addMsg('error', `Erreur IA : ${e.message}`);
-        setStatus('error');
-        task.running = false;
-        saveTask();
-        refreshButtons();
+        const resumeAt = e.retryAfterMs ? Date.now() + e.retryAfterMs : parseFrenchResumeAt(e.message);
+        pauseTask(e.message, resumeAt);
         return;
       }
-      if (!task.running) { saveTask(); refreshButtons(); return; }
+      if (!task || !task.running || navigating) { saveTask(); refreshButtons(); return; }
 
       task.history.push({ role: 'assistant', content: text });
       const parsed = parseActions(text);
-      for (const p of parsed.prose) addMsg('ai', p);
+      addMsg('ai', parsed.prose.length ? parsed.prose.join('\n') : `${parsed.actions.length} action(s)${parsed.done ? ' + fin' : ''} proposée(s)`, text);
 
-      if (parsed.done) {
-        addMsg('done', parsed.done);
-        setStatus('done');
+      // --- FIN : on refuse si rien n'a été fait ---
+      if (parsed.done && !parsed.actions.length) {
+        const needsTyping = WRITE_RE.test(task.goal);
+        const premature = task.actions === 0 || snap.count === 0 || (needsTyping && !task.typed);
+        if (premature && task.finRejects < MAX_FIN_REJECTS) {
+          task.finRejects++;
+          addMsg('warn', task.actions === 0
+            ? 'Horde annonce la fin sans avoir rien fait : on le relance.'
+            : "Horde annonce la fin trop tôt (rien n'a été écrit ou la page est vide) : on le relance.");
+          const guess = task.actions === 0 ? guessUrlFromGoal(task.goal) : null;
+          if (guess && !alreadyThere(guess)) {
+            addMsg('act', `Navigation automatique : ${guess}`);
+            go(guess, [`OK : navigation vers ${guess} (lancée automatiquement car tu avais répondu FIN sans agir)`]);
+            return;
+          }
+          task.pending = task.actions === 0
+            ? "ERREUR : tu as répondu FIN alors qu'AUCUNE action n'a été exécutée, donc RIEN n'a été fait. Réponds avec de vraies actions (OUVRE, CLIC, ECRIS, TOUCHE)."
+            : "ERREUR : tu as répondu FIN trop tôt : la tâche demande d'écrire/envoyer du texte et rien n'a été écrit (ou la page n'était pas chargée). Continue : ECRIS dans le champ de message avec son étiquette, puis TOUCHE Entrée, et seulement ensuite FIN.";
+          saveTask();
+          continue;
+        }
+        if (task.actions === 0) {
+          addMsg('error', 'Horde déclare avoir terminé mais n\'a effectué aucune action. Essaie un autre modèle (Réglages) ou reformule.');
+          setStatus('error');
+        } else {
+          if (needsTyping && !task.typed) addMsg('warn', "Attention : Horde dit avoir fini mais n'a rien écrit.");
+          addMsg('done', parsed.done);
+          setStatus('done');
+        }
         task.running = false;
+        task.paused = false;
+        task.completed = true;
+        task.resumeAt = 0;
         saveTask();
         refreshButtons();
         return;
       }
+
       if (!parsed.actions.length) {
         task.pending = "Ta réponse ne contenait aucune action comprise. Réponds UNIQUEMENT avec des lignes du protocole (CLIC, ECRIS, TOUCHE, OUVRE, SCROLL, FIN).";
-        addMsg('warn', 'Aucune action comprise dans la réponse, nouvelle demande envoyée à l\'IA.');
+        addMsg('warn', "Aucune action comprise dans la réponse, nouvelle demande envoyée.");
         saveTask();
         continue;
       }
 
+      // --- exécution ---
       const results = [];
+      let failed = parsed.actions.length > MAX_ACTIONS_PER_TURN;
       for (const a of parsed.actions.slice(0, MAX_ACTIONS_PER_TURN)) {
-        if (!task.running) break;
+        if (!task.running || navigating) break;
 
-        // OUVRE : navigue dans le même onglet. La tâche est persistée et reprendra
-        // automatiquement sur la nouvelle page (chargée par le même userscript).
         if (a.type === 'open') {
-          results.push(`OK : navigation vers : ${a.url}`);
-          addMsg('act', `Navigation : ${a.url}`);
-          task.pending = 'RÉSULTAT DE TES ACTIONS :\n' + results.join('\n') + '\n(ta tâche reprend automatiquement sur la nouvelle page)';
-          task.running = true;
-          saveTask();
-          location.assign(a.url);
+          results.push(`OK : navigation vers ${a.url}`);
+          addMsg('act', `Ouvre ${a.url}`);
+          go(a.url, results);
           return;
+        }
+        if (a.type === 'observe') { results.push('OK : nouvelle vue demandée'); failed = true; break; }
+        if (a.type === 'scroll' && snap.count > 0 && !snap.hasOff && scrollWarned !== location.href) {
+          scrollWarned = location.href;
+          const msg = "SCROLL refusé : tout ce qui est visible est déjà listé (aucun élément « hors écran »). Choisis une étiquette de la liste et fais CLIC dessus.";
+          results.push(`ÉCHEC : ${msg}`);
+          addMsg('warn', msg);
+          failed = true;
+          break;
+        }
+
+        // Garde anti-boucle : la même action (même cible) répétée 3 fois de suite sans
+        // avancer signale que la page ne réagit pas — on renvoie l'IA vers la liste.
+        const akey = a.type + ':' + (a.label || a.url || a.key || a.dir || '');
+        if (akey === task.lastActionKey) task.sameActionCount = (task.sameActionCount || 0) + 1;
+        else { task.lastActionKey = akey; task.sameActionCount = 1; }
+        if ((a.type === 'scroll' || a.type === 'click') && (task.sameActionCount || 0) >= 3) {
+          const msg = `ACTION RÉPÉTÉE ${task.sameActionCount} FOIS sans avancer (${akey}) : la page ne réagit pas. Choisis une AUTRE étiquette dans [ÉLÉMENTS INTERACTIFS], ou réponds FIN si la tâche est déjà accomplie.`;
+          results.push(`ÉCHEC : ${msg}`);
+          addMsg('warn', msg);
+          failed = true;
+          break;
         }
 
         let r;
-        try {
-          r = await act({ ...a, gen: snap.gen });
-        } catch (e) {
-          r = { ok: false, err: 'erreur pendant l\'action' };
-        }
+        try { r = await act({ ...a, gen: snap.gen }); }
+        catch (e) { r = { ok: false, err: "erreur pendant l'action" }; }
+
         if (r && r.ok) {
+          task.actions++;
+          if (a.type === 'type') task.typed = (task.typed || 0) + 1;
           results.push(`OK : ${r.msg}`);
           addMsg('act', r.msg);
-          if (r.scrolled) { results.push('Page défilée : utilise les nouvelles étiquettes au tour suivant.'); break; }
+          await sleep(SETTLE_MS);
+          if (r.scrolled) { results.push('Page défilée : utilise les nouvelles étiquettes au tour suivant.'); failed = true; break; }
         } else {
           const err = (r && (r.err || r.msg)) || 'échec';
           results.push(`ÉCHEC : ${err}`);
           addMsg('warn', err);
           results.push('La page a probablement changé : utilise la NOUVELLE description ci-dessous.');
+          failed = true;
           break;
         }
       }
 
-      if (state.cursor) state.cursor.style.opacity = '0';
+      // FIN arrivé dans la même réponse que les actions : on conclut seulement si tout s'est bien passé.
+      if (parsed.done && !failed && task.running && !navigating) {
+        if (!(WRITE_RE.test(task.goal) && !task.typed)) {
+          addMsg('done', parsed.done);
+          setStatus('done');
+          task.running = false;
+          task.paused = false;
+          task.completed = true;
+          task.resumeAt = 0;
+          saveTask();
+          refreshButtons();
+          return;
+        }
+        results.push("FIN ignoré : la tâche demande d'écrire du texte et rien n'a été écrit. Continue avec ECRIS puis TOUCHE Entrée.");
+        addMsg('warn', "FIN ignoré : rien n'a encore été écrit.");
+      }
+
+      setCursorText('réfléchit…');
+      if (navigating) return;
       task.pending = 'RÉSULTAT DE TES ACTIONS :\n' + results.join('\n');
       saveTask();
+      await sleep(SETTLE_MS);
     }
 
     if (task && task.running) {
-      addMsg('warn', `Limite de ${MAX_STEPS} étapes atteinte. Relance une tâche pour continuer.`);
-      setStatus('stopped');
       task.running = false;
+      task.paused = true;
+      task.completed = false;
+      task.resumeAt = 0;
+      task.pauseReason = `limite de ${MAX_STEPS} étapes atteinte`;
+      task.step = 0;
+      task.pending = [task.pending, 'La limite d’étapes a été atteinte. Continue sans répéter les actions déjà confirmées.'].filter(Boolean).join('\n');
+      addMsg('warn', `Limite de ${MAX_STEPS} étapes atteinte. Le contexte est conservé : clique sur « Continuer » pour poursuivre.`);
+      setStatus('pause');
       saveTask();
     }
     refreshButtons();
@@ -932,53 +1672,104 @@
 
   // ---------- reprise après navigation ----------
 
+  // Si la page se décharge pendant une tâche (clic sur un lien, OUVRE...), on marque la tâche
+  // comme "en navigation" : seule la page qui se charge dans les 20 s suivantes la reprend.
+  window.addEventListener('pagehide', () => {
+    if (task && task.running && !navigating) {
+      navigating = true;
+      task.actions = Math.max(task.actions, 1);
+      task.pending = 'RÉSULTAT DE TES ACTIONS :\nOK : ta dernière action a chargé une nouvelle page.';
+      saveTask(Date.now());
+    }
+  });
+
   function resume() {
-    const saved = loadTask();
-    if (!saved) return;
-    task = saved;
+    const d = GM_getValue(TASK_KEY, null);
+    if (!d) return;
+
+    const recentNavigation = !!(d.active && d.nav && Date.now() - d.nav <= NAV_WINDOW_MS);
+    task = {
+      running: false,
+      paused: !!d.paused || (!!d.active && !recentNavigation),
+      completed: !!d.completed,
+      resumeAt: Number(d.resumeAt) || 0,
+      pauseReason: d.pauseReason || '',
+      goal: d.goal || '',
+      history: Array.isArray(d.history) ? d.history : [],
+      pending: d.pending || '',
+      step: d.step || 0,
+      actions: d.actions || 0,
+      finRejects: d.finRejects || 0,
+      autoClicks: d.autoClicks || 0,
+      typed: d.typed || 0
+    };
+
+    const saved = GM_getValue(LOG_KEY, []);
+    logStore = Array.isArray(saved) ? saved : [];
     buildUI();
-    addMsg('warn', `Reprise de la tâche (étape ${task.step}) : « ${clip(task.goal, 80)} »`);
-    setStatus('run', task.step);
-    refreshButtons();
-    setTimeout(() => {
-      runLoop().catch(e => { addMsg('error', `Erreur interne : ${e.message}`); setStatus('error'); task && (task.running = false); saveTask(); refreshButtons(); });
-    }, RESUME_DELAY_MS);
+    renderLog();
+
+    if (recentNavigation) {
+      task.running = true;
+      task.paused = false;
+      saveTask(); // cet onglet réclame la tâche ; nav revient à 0
+      setOpen(true);
+      addMsg('warn', `Reprise sur ${location.hostname} (étape ${task.step})`);
+      setStatus('run', task.step);
+      refreshButtons();
+      showCursor('reprise…');
+      setTimeout(() => runLoop().catch(failLoop), RESUME_DELAY_MS);
+      return;
+    }
+
+    if (d.active && !recentNavigation) {
+      task.paused = true;
+      task.resumeAt = 0;
+      task.pauseReason = 'la page a été rechargée hors de la fenêtre de reprise automatique';
+      task.pending = [task.pending, 'CONTINUITÉ : la page a été rechargée ; vérifie l’état actuel avant de reprendre.'].filter(Boolean).join('\n');
+      saveTask();
+      setOpen(true);
+      addMsg('warn', 'Tâche récupérée en pause après rechargement. Le contexte est conservé.');
+    }
+
+    if (task.paused) {
+      setOpen(true);
+      setStatus('pause');
+      refreshButtons();
+      if (task.resumeAt > Date.now()) scheduleTaskResume(task.resumeAt);
+      else if (task.resumeAt) resumePausedTask(true);
+    } else {
+      setStatus(task.completed ? 'done' : 'idle');
+      refreshButtons();
+    }
   }
 
-  // ---------- démarrage robuste ----------
+  // ---------- démarrage ----------
 
-  // Les pages dynamiques (SPA) ou un DOM non prêt peuvent empêcher l'injection : on
-  // retente au DOMContentLoaded, au load, et on ré-attache le bouton s'il disparaît.
   function boot() {
     try {
       buildUI();
-      resume();
+      if (!resumed) { resumed = true; resume(); }
     } catch (e) {
       console.error('[Horde] erreur au démarrage :', e);
     }
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot, { once: true });
-  } else {
-    boot();
-  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
+  else boot();
   window.addEventListener('load', boot);
+
+  // Les SPA (Discord...) peuvent arracher des nœuds : on rattache le panneau s'il disparaît.
   setInterval(() => {
     try {
-      if (!ui || !ui.btn.isConnected) { ui = null; buildUI(); }
-    } catch (e) { console.error('[Horde] erreur de ré-attachement :', e); }
+      if (!ui || !ui.host.isConnected) { ui = null; buildUI(); }
+      if (isOpen && !document.documentElement.classList.contains('horde-open')) applyOpen();
+    } catch (e) { console.error('[Horde] erreur de rattachement :', e); }
   }, 2000);
 
-  // Bouton dans le menu de l'icône Violentmonkey (là où sont les extensions) :
-  // clic sur l'icône Violentmonkey → « Ouvrir le panneau Horde ».
   try {
-    GM_registerMenuCommand('Ouvrir le panneau Horde', () => {
-      buildUI();
-      ui.panel.classList.remove('hidden');
-      ui.log.scrollTop = ui.log.scrollHeight;
-    });
+    GM_registerMenuCommand('Ouvrir le panneau Horde', () => { buildUI(); setOpen(true); });
   } catch (e) { console.error('[Horde] menu indisponible :', e); }
 
-  console.log('[Horde] script chargé sur', location.hostname);
+  console.log('[Horde] v2.6 chargé sur', location.hostname);
 })();
