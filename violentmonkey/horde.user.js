@@ -944,5 +944,8 @@
   }
 
   // Si le document est déjà prêt, démarre tout de suite ; sinon attend DOMContentLoaded.
+  // buildUI() est appelé systématiquement : sans lui, le bouton flottant n'apparaîtrait
+  // que lors d'un message ou d'une reprise de tâche.
+  buildUI();
   resume();
 })();
