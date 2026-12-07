@@ -502,7 +502,8 @@
 
   function verify(label, gen) {
     const rec = state.labels.get(label);
-    if (!rec || rec.gen !== gen) return { ok: false, err: `étiquette ${label} inconnue (description expirée)` };
+    if (!rec) return { ok: false, err: `étiquette ${label} inexistante : utilise UNIQUEMENT une étiquette listée dans [ÉLÉMENTS INTERACTIFS] de la description` };
+    if (rec.gen !== gen) return { ok: false, err: `étiquette ${label} périmée : la description a changé, réobserve la nouvelle` };
     const el = rec.el;
     if (!el || !el.isConnected) return { ok: false, err: `l'élément ${label} a disparu (la page a changé)` };
     if (fingerprint(el) !== rec.fp) return { ok: false, err: `l'élément ${label} n'est plus le même (la page a changé)` };
