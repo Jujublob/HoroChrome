@@ -1,9 +1,9 @@
 // ==UserScript==
-// @name         Horde — agent IA (Violentmonkey)
-// @namespace    horochrome
-// @version      1.0.0
-// @description  Horde, agent IA (AI Horde) en userscript : lit la page en texte pur avec étiquettes, clique avec une souris virtuelle, tape au clavier et navigue. Version Violentmonkey de l'extension HoroChrome — fonctionne page par page, la tâche reprend automatiquement après chaque navigation.
-// @author       HoroChrome
+// @name         ChromHorde (Violentmonkey)
+// @namespace    chromhorde
+// @version      1.1.0
+// @description  Agent IA Horde dans le navigateur. Version Violentmonkey : lit la page en texte pur avec étiquettes, clique avec une souris virtuelle, tape au clavier et navigue — la tâche reprend automatiquement après chaque navigation.
+// @author       ChromHorde
 // @match        *://*/*
 // @exclude      https://oai.aihorde.net/*
 // @grant        GM_xmlhttpRequest
@@ -16,7 +16,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 
-// Horde (userscript Violentmonkey) — même protocole que l'extension HoroChrome :
+// Horde (userscript Violentmonkey) — même protocole que l'extension ChromHorde :
 // page -> texte étiqueté (A, B, C...), réponses = lignes d'action (CLIC, ECRIS, TOUCHE,
 // OUVRE, SCROLL, FIN), souris virtuelle animée, sécurité anti-changement de page.
 // Différence avec l'extension : pas de groupe d'onglets ni de panneau latéral Chrome.
@@ -184,7 +184,6 @@
       '- Après OUVRE, un SCROLL ou un clic qui change la page : TERMINE ta réponse sur cette action. Les nouvelles étiquettes arrivent au tour suivant — ne continue jamais avec des étiquettes d\'avant le changement.',
       '- Si une action a échoué (message « la page a changé » ou « étiquette inconnue »), ne la réessaie pas à l\'aveugle : observe la NOUVELLE description fournie et adapte-toi.',
       '- Élément marqué « hors écran » : fais SCROLL d\'abord, ou clique quand même (défilement automatique) seulement si tu es sûr de son étiquette.',
-      '- Ne tape jamais de mot de passe ni de donnée bancaire : réponds FIN "Je ne peux pas saisir de mot de passe ni de données bancaires — fais-le toi-même".',
       '- Reste strictement dans la tâche demandée. Une liste déroulante se remplit avec ECRIS + le texte exact du choix.',
       '- Réponds UNIQUEMENT avec des lignes d\'action du protocole (aucune prose, aucun bloc de code), sauf le texte entre guillemets.'
     ].join('\n');
@@ -704,8 +703,9 @@
 
     const btn = document.createElement('button');
     btn.id = 'horde-btn';
-    btn.textContent = '🐴';
-    btn.title = 'Horde — agent IA (Violentmonkey)';
+    btn.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" style="display:block;margin:auto;pointer-events:none;">' +
+      '<path d="M4 3 L4 12 Q4 17 8 19 L6 22 L9 22 L11 19.6 Q12 19.8 13 19.6 L15 22 L18 22 L16 19 Q20 17 20 12 L20 3 L16.5 6.5 L7.5 6.5 Z" fill="currentColor"/></svg>';
+    btn.title = 'ChromHorde';
     document.documentElement.appendChild(btn);
 
     const panel = document.createElement('div');
@@ -713,7 +713,7 @@
     panel.className = 'hidden';
     panel.innerHTML = `
       <div class="horde-head">
-        <div class="horde-brand"><span class="name">Horde</span><span class="sub">par HoroChrome</span></div>
+        <div class="horde-brand"><span class="name">Horde</span><span class="sub">---</span></div>
         <div style="display:flex;gap:5px;">
           <button id="horde-clear" title="Nouvelle tâche">✚</button>
           <button id="horde-gear" title="Réglages">⚙</button>
@@ -730,7 +730,7 @@
       <div class="horde-log" id="horde-log"></div>
       <div class="horde-status" id="horde-status">Prêt. Horde agit dans cet onglet ; il reprend sa tâche après chaque navigation.</div>
       <div class="horde-foot">
-        <textarea id="horde-in" rows="2" placeholder="Ex : cherche le prix d'un billet Paris–Rome et ouvre la meilleure offre"></textarea>
+        <textarea id="horde-in" rows="2" placeholder="Ex : ouvre google.com, cherche un vol Paris–Rome en mai et garde le moins cher ouvert"></textarea>
         <button id="horde-send" title="Lancer Horde">▶</button>
         <button id="horde-stop" title="Arrêter Horde" class="hidden">■</button>
       </div>
@@ -793,7 +793,7 @@
   }
 
   const STATUS_TEXT = {
-    idle: 'Prêt. Horde agit dans cet onglet ; il reprend sa tâche après chaque navigation.',
+    idle: 'Prêt. Horde agit dans cet onglet.',
     run: (n) => `Horde agit… (étape ${n})`,
     think: (n) => `Horde réfléchit… (étape ${n})`,
     done: 'Tâche terminée ✔',
@@ -935,7 +935,7 @@
     if (!saved) return;
     task = saved;
     buildUI();
-    addMsg('warn', `Reprise de la tâche de Horde (étape ${task.step}) : « ${clip(task.goal, 80)} »`);
+    addMsg('warn', `Reprise de la tâche (étape ${task.step}) : « ${clip(task.goal, 80)} »`);
     setStatus('run', task.step);
     refreshButtons();
     setTimeout(() => {

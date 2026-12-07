@@ -39,7 +39,7 @@ Une version **userscript** de Horde est disponible : `violentmonkey/horde.user.j
 
 Fonctionnement :
 
-- Un bouton **🐴** apparaît en bas à droite de chaque page : il ouvre le panneau de chat de Horde.
+- Un bouton avec le **logo Horde** apparaît en bas à droite de chaque page : il ouvre le panneau de chat de Horde.
 - Même protocole que l'extension : page en texte étiqueté, souris virtuelle, actions `CLIC`/`ECRIS`/`TOUCHE`/`OUVRE`/`SCROLL`/`FIN`.
 - **Reprise de tâche après navigation** : quand Horde navigue (clic sur un lien ou `OUVRE`), l'état de la tâche est conservé par le gestionnaire de userscripts et la boucle reprend automatiquement sur la nouvelle page.
 - Limites par rapport à l'extension : pas de groupe d'onglets dédié (Horde travaille dans l'onglet courant), pas de panneau latéral natif Chrome.
