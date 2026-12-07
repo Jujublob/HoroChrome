@@ -10,6 +10,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_registerMenuCommand
 // @grant        GM_addStyle
 // @connect      oai.aihorde.net
 // @noframes
@@ -943,9 +944,40 @@
     }, RESUME_DELAY_MS);
   }
 
-  // Si le document est déjà prêt, démarre tout de suite ; sinon attend DOMContentLoaded.
-  // buildUI() est appelé systématiquement : sans lui, le bouton flottant n'apparaîtrait
-  // que lors d'un message ou d'une reprise de tâche.
-  buildUI();
-  resume();
+  // ---------- démarrage robuste ----------
+
+  // Les pages dynamiques (SPA) ou un DOM non prêt peuvent empêcher l'injection : on
+  // retente au DOMContentLoaded, au load, et on ré-attache le bouton s'il disparaît.
+  function boot() {
+    try {
+      buildUI();
+      resume();
+    } catch (e) {
+      console.error('[Horde] erreur au démarrage :', e);
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
+  window.addEventListener('load', boot);
+  setInterval(() => {
+    try {
+      if (!ui || !ui.btn.isConnected) { ui = null; buildUI(); }
+    } catch (e) { console.error('[Horde] erreur de ré-attachement :', e); }
+  }, 2000);
+
+  // Bouton dans le menu de l'icône Violentmonkey (là où sont les extensions) :
+  // clic sur l'icône Violentmonkey → « Ouvrir le panneau Horde ».
+  try {
+    GM_registerMenuCommand('Ouvrir le panneau Horde', () => {
+      buildUI();
+      ui.panel.classList.remove('hidden');
+      ui.log.scrollTop = ui.log.scrollHeight;
+    });
+  } catch (e) { console.error('[Horde] menu indisponible :', e); }
+
+  console.log('[Horde] script chargé sur', location.hostname);
 })();
