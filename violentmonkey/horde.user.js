@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChromHorde (Violentmonkey)
 // @namespace    chromhorde
-// @version      2.6.1
+// @version      2.6.2
 // @description  Agent IA Horde : pilote le navigateur, cible mieux Discord et conserve le contexte pour reprendre les tâches.
 // @author       ChromHorde
 // @match        *://*/*
@@ -1744,6 +1744,47 @@
     }
   }
 
+  // ---------- diagnostic : un panneau IA externe est-il lisible depuis la page ? ----------
+
+  // Sans outils de dev : ce diagnostic scanne la page à la recherche du panneau d'une autre
+  // extension (iframe chrome-extension:// ou shadow DOM) et dit s'il est lisible, ce qui
+  // détermine si un « pont » Violentmonkey vers cette IA est possible.
+  function diagnoseExternalAI() {
+    const lines = [];
+    let found = 0;
+    const testIframe = (f, where) => {
+      const src = f.src || f.getAttribute('src') || '';
+      if (!/^chrome-extension:\/\//i.test(src)) return;
+      found++;
+      let readable = false;
+      try { readable = !!(f.contentDocument && f.contentDocument.body); } catch { readable = false; }
+      lines.push(`${where} → ${src.replace(/^chrome-extension:\/\//, '').slice(0, 45)}… : ${readable ? 'LISIBLE' : 'CROSS-ORIGIN (illisible)'}`);
+    };
+    for (const f of document.querySelectorAll('iframe')) testIframe(f, 'iframe de la page');
+
+    // Les interfaces injectées sont souvent dans un shadow DOM : on sonde en profondeur limitée.
+    const scan = (root, depth) => {
+      if (depth > 4) return;
+      for (const el of root.querySelectorAll('*')) {
+        const sr = el.shadowRoot;
+        if (!sr) continue;
+        for (const f of sr.querySelectorAll('iframe')) testIframe(f, `iframe dans shadow DOM de <${el.tagName.toLowerCase()}>`);
+        scan(sr, depth + 1);
+      }
+    };
+    scan(document, 0);
+
+    if (!found) {
+      addMsg('warn', "Diagnostic : aucun panneau IA externe détecté dans la page. Ouvre d'abord le panneau AI Sidebar (Ctrl+Maj+Y), puis relance « Diagnostic panneau IA externe ». S'il reste invisible pour ce diagnostic, il vit dans le side panel natif de Chrome ou un shadow DOM fermé : illisible depuis la page, pont impossible.");
+    } else {
+      const readable = lines.some(l => l.includes('LISIBLE'));
+      addMsg(readable ? 'done' : 'error', `Diagnostic du panneau IA externe :\n${lines.join('\n')}`);
+      addMsg(readable ? 'done' : 'warn', readable
+        ? 'Le panneau est lisible depuis la page : un pont Violentmonkey (coller le prompt, lire les réponses, exécuter les actions Horde) est POSSIBLE. Dis-le-moi et je le construis.'
+        : "Le panneau est cross-origin : Violentmonkey ne peut ni y écrire ni y lire. Pont impossible ; reste l'option « API personnalisée » dans Horde.");
+    }
+  }
+
   // ---------- démarrage ----------
 
   function boot() {
@@ -1769,6 +1810,7 @@
 
   try {
     GM_registerMenuCommand('Ouvrir le panneau Horde', () => { buildUI(); setOpen(true); });
+    GM_registerMenuCommand('Diagnostic panneau IA externe', () => { buildUI(); setOpen(true); diagnoseExternalAI(); });
   } catch (e) { console.error('[Horde] menu indisponible :', e); }
 
   console.log('[Horde] v2.6 chargé sur', location.hostname);
