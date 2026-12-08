@@ -48,6 +48,16 @@ Fonctionnement :
 
 L'extension interroge l'API [AI Horde](https://aihorde.net) (`oai.aihorde.net`, compatible OpenAI). Par défaut, une clé anonyme est utilisée ; vous pouvez mettre votre propre clé dans les réglages du panneau (⚙) et choisir le modèle parmi ceux disponibles.
 
+## Pont IA (userscript compagnon, pour IA Sidebar)
+
+`violentmonkey/pont-ia.user.js` : fait le pont avec une IA qui voit la page (ex. l'extension AI Sidebar) sans accès au DOM de son panneau. Trois étapes en boucle :
+
+1. **📋** copie le prompt (protocole JSON) dans le panneau de l'IA — une fois ; **📄** copie la liste numérotée des éléments de la page.
+2. L'IA répond par un bloc JSON d'actions ; colle-le dans le petit panneau en bas à droite : validation, puis exécution (case « auto » pour enchaîner).
+3. **🔄** renumérote après chaque action, et renvoie l'état à l'IA.
+
+Capacités : `clic`, `ecrire` (+`ajoute`), `touche`, `entree`, `defiler`, `lire` (texte → presse-papiers), `aller` (URL, dernière action), `attendre`, `"fini"`. Les éditeurs riches (Discord/Slate, Notion, Slack…) sont écrits par collage puis `insertText`, **avec vérification du DOM** ; l'Entrée bascule sur le bouton Envoyer si le texte reste dans le champ. Un curseur animé montre en temps réel où l'IA agit (case « curseur » pour le désactiver), le panneau est déplaçable par sa barre de titre et protégé par Shadow DOM.
+
 ## Horde CLI (hors navigateur, Termux / Linux)
 
 `termux/horde-cli.py` : le même cerveau IA dans le terminal, sans navigateur — idéal sur un Chromebook équipé de Termux. Python standard uniquement, aucune dépendance.
