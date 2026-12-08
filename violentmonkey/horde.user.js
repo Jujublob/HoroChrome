@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChromHorde (Violentmonkey)
 // @namespace    chromhorde
-// @version      2.6.2
+// @version      2.6.3
 // @description  Agent IA Horde : pilote le navigateur, cible mieux Discord et conserve le contexte pour reprendre les tâches.
 // @author       ChromHorde
 // @match        *://*/*
@@ -14,6 +14,7 @@
 // @grant        GM_addStyle
 // @connect      oai.aihorde.net
 // @connect      aihorde.net
+// @connect      *
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
@@ -57,7 +58,9 @@
   const settings = {
     key: GM_getValue('hordeKey', ANON_KEY),
     model: GM_getValue('hordeModel', FALLBACK_MODELS[0]),
-    shortcuts: GM_getValue('hordeShortcuts', DEFAULT_SHORTCUTS)
+    shortcuts: GM_getValue('hordeShortcuts', DEFAULT_SHORTCUTS),
+    baseUrl: GM_getValue('hordeBaseUrl', ''),
+    customModel: GM_getValue('hordeCustomModel', '')
   };
 
   let scrollWarned = '';
@@ -198,10 +201,14 @@
   }
 
   async function hordeChatOnce(model, messages, key) {
-    const r = await gmFetchJson(API_URL, {
+    // API personnalisée (compatible OpenAI) si renseignée dans les Réglages, sinon AI Horde.
+    const base = String(settings.baseUrl || '').trim().replace(/\/+$/, '');
+    const url = base ? base + '/chat/completions' : API_URL;
+    const custom = String(settings.customModel || '').trim();
+    const r = await gmFetchJson(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: REPLY_TOKENS })
+      body: JSON.stringify({ model: base && custom ? custom : model, messages, temperature: 0.2, max_tokens: REPLY_TOKENS })
     });
     if (r.status < 200 || r.status >= 300) {
       let m = (r.text || '').slice(0, 300);
@@ -236,8 +243,9 @@
 
   async function listModels() {
     if (modelsCache && modelsCache.length) return modelsCache;
+    const base = String(settings.baseUrl || '').trim().replace(/\/+$/, '');
     try {
-      const r = await gmFetchJson(MODELS_URL, {
+      const r = await gmFetchJson(base ? base + '/models' : MODELS_URL, {
         headers: { Authorization: `Bearer ${settings.key}` },
         timeout: MODELS_TIMEOUT_MS
       });
@@ -1210,12 +1218,18 @@
 
     const model = h('select');
     const key = h('input', { type: 'password', placeholder: '0000000000 (anonyme)', autocomplete: 'off' });
+    const baseUrl = h('input', { type: 'text', placeholder: 'API personnalisée (compatible OpenAI), ex : https://openrouter.ai/api/v1' });
+    baseUrl.value = settings.baseUrl || '';
+    const customModel = h('input', { type: 'text', placeholder: 'Modèle personnalisé, ex : anthropic/claude-sonnet-4' });
+    customModel.value = settings.customModel || '';
     const sc = h('textarea', { rows: '3', placeholder: 'discord = https://discord.com/channels/@me/123...' });
     sc.value = settings.shortcuts || '';
     const bSave = h('button', { class: 'btn primary', text: 'Enregistrer' });
     const settingsEl = h('div', { class: 'settings hidden' },
       h('label', { text: 'Modèle AI Horde' }), model,
       h('label', { text: 'Clé API Horde (vide = anonyme)' }), key,
+      h('label', { text: 'API personnalisée (compatible OpenAI) — laisse vide pour utiliser AI Horde' }), baseUrl,
+      h('label', { text: 'Modèle personnalisé (utilisé quand l\'API ci-dessus est remplie)' }), customModel,
       h('label', { text: 'Raccourcis : nom = URL (un par ligne). « ouvre discord » ouvrira l\'URL exacte.' }), sc,
       bSave);
 
@@ -1262,6 +1276,11 @@
       GM_setValue('hordeShortcuts', settings.shortcuts);
       GM_setValue('hordeModel', settings.model);
       GM_setValue('hordeKey', settings.key);
+      settings.baseUrl = baseUrl.value.trim();
+      settings.customModel = customModel.value.trim();
+      GM_setValue('hordeBaseUrl', settings.baseUrl);
+      GM_setValue('hordeCustomModel', settings.customModel);
+      modelsCache = null;
       key.value = '';
       key.placeholder = settings.key === ANON_KEY ? '0000000000 (anonyme)' : 'clé enregistrée';
       addMsg('done', 'Réglages enregistrés.');
