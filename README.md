@@ -48,6 +48,18 @@ Fonctionnement :
 
 L'extension interroge l'API [AI Horde](https://aihorde.net) (`oai.aihorde.net`, compatible OpenAI). Par défaut, une clé anonyme est utilisée ; vous pouvez mettre votre propre clé dans les réglages du panneau (⚙) et choisir le modèle parmi ceux disponibles.
 
+## Horde CLI (hors navigateur, Termux / Linux)
+
+`termux/horde-cli.py` : le même cerveau IA dans le terminal, sans navigateur — idéal sur un Chromebook équipé de Termux. Python standard uniquement, aucune dépendance.
+
+```bash
+pkg install python
+python termux/horde-cli.py
+```
+
+- Conversation multi-tours avec historique persistant (`~/.horde_cli_history.json`), commandes `/nouvelle` et `/quit`.
+- Personnalisable par variables d'environnement : `HORDE_API_URL` (tout endpoint compatible OpenAI), `HORDE_KEY`, `HORDE_MODEL`.
+
 ## Confidentialité
 
 - Aucune donnée n'est envoyée ailleurs qu'à l'API AI Horde choisie.
