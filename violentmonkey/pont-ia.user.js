@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pont IA (AI Sidebar)
 // @namespace    local.pont
-// @version      0.2.0
+// @version      0.3.0
 // @description  Numérote les éléments cliquables, affiche le protocole pour l'IA, exécute les actions collées — curseur animé, écriture riche vérifiée (Discord/Slate), touches et lecture d'éléments.
 // @match        *://*/*
 // @run-at       document-idle
@@ -29,6 +29,7 @@
     '{"actions":[',
     '{"type":"clic","id":12},',
     '{"type":"ecrire","id":5,"texte":"...","ajoute":false},',
+    '  (variante : {"type":"ecrire","cible":"textbox","texte":"..."} vise la zone de message sans numéro),',
     '{"type":"touche","touche":"Entree"},',
     '{"type":"defiler","pixels":600},',
     '{"type":"lire","id":7},',
@@ -59,6 +60,7 @@
   let plan = null;
   let enCours = false;
   let dernierChamp = null;
+  let empreintes = [];
   let curseurActif = true;
 
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -141,7 +143,7 @@
   panneau.className = 'panneau';
   const titre = creer('div', {});
   titre.className = 'titre';
-  titre.append(creer('b', {}, 'Pont IA'), creer('span', {}, 'v0.2'));
+  titre.append(creer('b', {}, 'Pont IA'), creer('span', {}, 'v0.3'));
   const statut = creer('div', {});
   statut.className = 'statut';
   const zone = creer('textarea', {});
@@ -232,15 +234,21 @@
     return (role ? role : el.tagName.toLowerCase()) + (t ? ' « ' + t.slice(0, 30) + ' »' : '');
   }
 
+  function empreinte(el) {
+    return libelle(el).replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
   function indexer(silencieux) {
     conteneurAbs.replaceChildren();
     conteneurFixe.replaceChildren();
     cibles = [];
+    empreintes = [];
     for (const el of document.querySelectorAll(SELECTEUR)) {
       if (cibles.length >= CFG.maxMarqueurs) break;
       if (el.closest('#pont-racine')) continue;
       if (!visible(el)) continue;
       cibles.push(el);
+      empreintes.push(empreinte(el));
       const r = el.getBoundingClientRect();
       const fixe = estFixe(el);
       const badge = creer('div', {
@@ -281,9 +289,14 @@
       }
       const out = { type: a.type };
       if (a.type === 'clic' || a.type === 'ecrire' || a.type === 'lire') {
-        const id = Number(a.id);
-        if (!Number.isInteger(id) || id < 1 || id > cibles.length) throw new Error(n + 'id invalide (' + a.id + ')');
-        out.id = id;
+        if (Object.prototype.hasOwnProperty.call(a, 'cible')) {
+          if (a.cible !== 'textbox') throw new Error(n + 'cible inconnue (' + a.cible + ') : seule "textbox" est permise');
+          out.cible = 'textbox';
+        } else {
+          const id = Number(a.id);
+          if (!Number.isInteger(id) || id < 1 || id > cibles.length) throw new Error(n + 'id invalide (' + a.id + ')');
+          out.id = id;
+        }
       }
       if (a.type === 'ecrire') {
         if (typeof a.texte !== 'string') throw new Error(n + 'texte manquant');
@@ -320,14 +333,14 @@
   }
 
   function decrire(a) {
-    const cibleTxt = (id) => { const e = cibles[id - 1]; return e ? libelle(e) : '?'; };
+    const ou = 'cible' in a ? 'zone de texte' : '#' + a.id + ' (' + (cibles[a.id - 1] ? libelle(cibles[a.id - 1]) : '?') + ')';
     switch (a.type) {
-      case 'clic': return 'clic #' + a.id + ' (' + cibleTxt(a.id) + ')';
-      case 'ecrire': return (a.ajoute ? 'ajouter « ' : 'écrire « ') + a.texte.replace(/\s+/g, ' ').slice(0, 40) + ' » dans #' + a.id + ' (' + cibleTxt(a.id) + ')';
+      case 'clic': return 'clic ' + ou;
+      case 'ecrire': return (a.ajoute ? 'ajouter « ' : 'écrire « ') + a.texte.replace(/\s+/g, ' ').slice(0, 40) + ' » dans ' + ou;
       case 'entree': return 'touche Entrée';
       case 'touche': return 'touche ' + a.touche;
       case 'defiler': return 'défiler de ' + a.pixels + ' px';
-      case 'lire': return 'lire #' + a.id + ' (' + cibleTxt(a.id) + ')';
+      case 'lire': return 'lire ' + ou;
       case 'aller': return 'aller sur ' + a.url;
       case 'attendre': return 'attendre ' + a.ms + ' ms';
     }
@@ -359,7 +372,24 @@
     if (!el || !el.isConnected) {
       throw new Error('élément #' + id + ' introuvable : appuie sur 🔄 puis renvoie la page à l\'IA');
     }
+    const avant = empreintes[id - 1];
+    const maintenant = empreinte(el);
+    if (avant && maintenant !== avant) {
+      throw new Error('l\'élément #' + id + ' a changé depuis la numérotation (' + avant + ' → ' + maintenant + ') : action annulée par sécurité — appuie sur 🔄 et renvoie la page à l\'IA');
+    }
     return el;
+  }
+
+  // Cible explicite sans numéro : "textbox" vise la dernière zone de texte éditable visible.
+  function resoudre(a) {
+    if ('cible' in a) {
+      if (a.cible !== 'textbox') throw new Error('cible inconnue (' + a.cible + ') : seule "textbox" est permise');
+      const editeurs = [...document.querySelectorAll('[role="textbox"], [contenteditable="true"], [contenteditable=""]')].filter(visible);
+      const el = editeurs[editeurs.length - 1];
+      if (!el) throw new Error('aucune zone de texte éditable visible pour cible:"textbox"');
+      return el;
+    }
+    return cible(a.id);
   }
 
   function mettreEnVue(el) {
@@ -458,6 +488,9 @@
     const el = champActifPourEntree();
     if (typeof el.focus === 'function') el.focus({ preventScroll: true });
     const editable = el.isContentEditable || el instanceof HTMLTextAreaElement;
+    if (editable && /\{\s*[“"]actions[”"]\s*:/.test(el.innerText || '')) {
+      throw new Error('le champ contient du JSON du Pont : Entrée refusée par sécurité — efface d\'abord ce texte');
+    }
     const avant = editable ? texteEditableNormalise(el) : '';
     const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
     const pasAnnule = el.dispatchEvent(new KeyboardEvent('keydown', opts));
@@ -509,7 +542,7 @@
   async function executer(a) {
     switch (a.type) {
       case 'clic': {
-        const el = cible(a.id);
+        const el = resoudre(a);
         mettreEnVue(el);
         await versElement(el);
         surligner(el);
@@ -517,7 +550,7 @@
         break;
       }
       case 'ecrire': {
-        const el = cible(a.id);
+        const el = resoudre(a);
         mettreEnVue(el);
         await versElement(el);
         surligner(el);
@@ -536,7 +569,7 @@
         break;
       }
       case 'lire': {
-        const el = cible(a.id);
+        const el = resoudre(a);
         mettreEnVue(el);
         await versElement(el);
         surligner(el);
@@ -636,7 +669,13 @@
   const bGo = bouton('▶', 'Exécuter les actions collées', () => {
     if (!plan) analyserZone(); else lancer();
   }, true);
-  const bNum = bouton('🔄', 'Renuméroter les éléments (avant d\'envoyer la page à l\'IA)', () => indexer(false));
+  const bNum = bouton('🔄', 'Renuméroter les éléments (avant d\'envoyer la page à l\'IA)', () => {
+    if (plan || zone.value.trim()) {
+      plan = null;
+      dire('Page renumérotée : si la réponse de l\'IA visait les anciens numéros, recolle-la.', 'err');
+    }
+    indexer(false);
+  });
   const bMarq = bouton('🏷', 'Afficher / masquer les numéros', () => {
     marqueursActifs = !marqueursActifs;
     memoEcrire('marqueurs', marqueursActifs);
@@ -659,6 +698,16 @@
   });
 
   zone.addEventListener('paste', () => setTimeout(analyserZone, 0));
+
+  // Sécurité : le JSON du Pont ne doit jamais atterrir dans un champ de la page (ex. Discord).
+  document.addEventListener('paste', (e) => {
+    const texte = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+    if (!/^\s*\{\s*[“"]actions[”"]\s*:/.test(texte)) return;
+    if (e.composedPath().includes(racine)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dire('⚠ Collage annulé : ce JSON visait la page (champ Discord ?), pas le Pont. Colle-le dans le panneau du Pont.', 'err');
+  }, true);
 
   colBoutons.append(bGo, bNum, bMarq, bListe, bCopie, bBande, etiquetteAuto, etiquetteCurseur);
   document.documentElement.append(racine, conteneurAbs, conteneurFixe);

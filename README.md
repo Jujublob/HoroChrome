@@ -56,7 +56,9 @@ L'extension interroge l'API [AI Horde](https://aihorde.net) (`oai.aihorde.net`, 
 2. L'IA répond par un bloc JSON d'actions ; colle-le dans le petit panneau en bas à droite : validation, puis exécution (case « auto » pour enchaîner).
 3. **🔄** renumérote après chaque action, et renvoie l'état à l'IA.
 
-Capacités : `clic`, `ecrire` (+`ajoute`), `touche`, `entree`, `defiler`, `lire` (texte → presse-papiers), `aller` (URL, dernière action), `attendre`, `"fini"`. Les éditeurs riches (Discord/Slate, Notion, Slack…) sont écrits par collage puis `insertText`, **avec vérification du DOM** ; l'Entrée bascule sur le bouton Envoyer si le texte reste dans le champ. Un curseur animé montre en temps réel où l'IA agit (case « curseur » pour le désactiver), le panneau est déplaçable par sa barre de titre et protégé par Shadow DOM.
+Capacités : `clic`, `ecrire` (+`ajoute`), `touche`, `entree`, `defiler`, `lire` (texte → presse-papiers), `aller` (URL, dernière action), `attendre`, `"fini"`. Les éditeurs riches (Discord/Slate, Notion, Slack…) sont écrits par collage puis `insertText`, **avec vérification du DOM** ; l'Entrée bascule sur le bouton Envoyer si le texte reste dans le champ.
+
+Sécurités anti-dérive (v0.3) : chaque action vérifie que l'élément porte toujours le même libellé qu'au moment de la numérotation — si la page a bougé, l'action est annulée au lieu de frapper le mauvais élément ; coller le JSON du Pont dans un champ de la page (ex. Discord) est intercepté et annulé ; l'Entrée refuse de partir si le champ contient du JSON ; `🔄` invalide un plan en attente. `{"type":"ecrire","cible":"textbox","texte":"..."}` vise la zone de message sans numéro. Un curseur animé montre en temps réel où l'IA agit (case « curseur » pour le désactiver), le panneau est déplaçable par sa barre de titre et protégé par Shadow DOM.
 
 ## Horde CLI (hors navigateur, Termux / Linux)
 
