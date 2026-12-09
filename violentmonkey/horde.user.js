@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChromHorde (Violentmonkey)
 // @namespace    chromhorde
-// @version      2.6.3
+// @version      2.6.4
 // @description  Agent IA Horde : pilote le navigateur, cible mieux Discord et conserve le contexte pour reprendre les tâches.
 // @author       ChromHorde
 // @match        *://*/*
@@ -362,6 +362,9 @@
       'TOUCHE <touche>                   Entrée, Tab, Échap, Haut, Bas, Gauche, Droite, Espace, Suppr',
       'OUVRE "https://..."               navigue vers cette URL (même onglet)',
       'SCROLL haut | SCROLL bas          fait défiler la page',
+      'ATTENDS <secondes>               attend avant la prochaine vue de la page (1 à 30 s, ex : ATTENDS 3)',
+      'ATTENDS-CHANGEMENT [max <s>]     attend que la page change avant de continuer (max 10 s par défaut, 30 s au plus)',
+      'SI [PAS] "texte" ALORS ... FIN-SI  actions entre SI et FIN-SI exécutées SEULEMENT si le texte visible de la page correspond (casse et accents ignorés). Version courte sur une ligne : SI "réussi" ALORS CLIC G',
       'FIN "résumé"                      tâche terminée',
       '',
       'RÈGLES :',
@@ -377,6 +380,8 @@
       '- Après OUVRE, SCROLL, ou un clic qui change la page : TERMINE ta réponse sur cette action. Les nouvelles étiquettes arrivent au tour suivant.',
       '- Si une action a échoué, ne la réessaie pas à l\'aveugle : observe la NOUVELLE description et adapte-toi.',
       '- Élément « hors écran » : fais SCROLL d\'abord.',
+      '- Page lente (chargement, animation, confirmation qui tarde) : ATTENDS-CHANGEMENT plutôt que de refaire la même action, ou ATTENDS 3 si tu sais qu\'il faut laisser le temps.',
+      '- Utilise SI...ALORS pour n\'agir que si un texte précis est apparu ou a disparu (ex : SI "réussi" ALORS CLIC G). PAS inverse la condition.',
       '- Liste déroulante : ECRIS + le texte exact du choix.',
       '- Réponds UNIQUEMENT avec des lignes d\'action (aucune prose, aucun bloc de code), sauf le texte entre guillemets.',
       '',
@@ -392,48 +397,78 @@
 
   function parseActions(text) {
     const res = { prose: [], actions: [], done: null };
-    for (const raw of (text || '').split('\n')) {
-      let l = raw.trim().replace(/^[*•\-–\d.)\]\s]+/, '').trim();
-      if (!l || /^```/.test(l)) continue;
-      if (/^(R[ÉE]FL[ÉE]CH|ANALYSE|OBSERVATION|COMMENTAIRE|NOTE)\s*:/i.test(l)) { res.prose.push(l.replace(/^[^:]*:\s*/, '')); continue; }
+    let grp = null;
+    const fermerGrp = () => { if (grp) { res.actions.push(grp); grp = null; } };
+    const push = (a) => (grp ? grp.actions : res.actions).push(a);
 
-      let m = /^(?:FIN|DONE|TERMIN[ÉE]E?)\b\s*:?\s*(.*)$/i.exec(l);
-      if (m) { res.done = (m[1].replace(/^["“”']|["“”']$/g, '') || 'Terminé.').trim(); continue; }
+    const traiterLigne = (l) => {
+      let m = /^(?:FIN|DONE|TERMIN[\u00c9E]E?)\b\s*:?\s*(.*)$/i.exec(l);
+      if (m) { res.done = (m[1].replace(/^["\u201c\u201d']|["\u201c\u201d']$/g, '') || 'Termin\u00e9.').trim(); return; }
 
-      m = /^(?:OUVRE|OPEN|GOTO|NAVIGUE|NAVIGATE|VISITE)\b\s*(?:sur|à|vers|to)?\s*(.*)$/i.exec(l);
+      m = /^(?:OUVRE|OPEN|GOTO|NAVIGUE|NAVIGATE|VISITE)\b\s*(?:sur|\u00e0|vers|to)?\s*(.*)$/i.exec(l);
       if (m) {
         const url = resolveSite(m[1]);
-        if (url) res.actions.push({ type: 'open', url });
+        if (url) push({ type: 'open', url });
         else res.prose.push(l);
-        continue;
+        return;
       }
 
-      m = /^(?:ECRIS|ÉCRIS|TYPE|WRITE)(\+)?\s*(?:([A-Z]{1,2})\b)?\s*(?:sur|dans|into|in)?\s*(.*)$/i.exec(l);
+      m = /^(?:ECRIS|\u00c9CRIS|TYPE|WRITE)(\+)?\s*(?:([A-Z]{1,2})\b)?\s*(?:sur|dans|into|in)?\s*(.*)$/i.exec(l);
       if (m) {
         const label = m[2] ? m[2].toUpperCase() : null;
-        const tm = /["“](.*?)[”"]\s*$/.exec(m[3]) || /["“](.*?)[”"]/.exec(m[3]);
-        if (tm) res.actions.push({ type: 'type', label, text: tm[1], append: m[1] === '+' });
-        else if (label) res.actions.push({ type: 'click', label });
-        continue;
+        const tm = /["\u201c](.*?)[\u201d"]\s*$/.exec(m[3]) || /["\u201c](.*?)[\u201d"]/.exec(m[3]);
+        if (tm) push({ type: 'type', label, text: tm[1], append: m[1] === '+' });
+        else if (label) push({ type: 'click', label });
+        return;
       }
 
       m = /^(?:CLIC|CLICK)\b\s*(?:sur\s*)?(?:de\s*)?(?:l[ea]\s*)?([A-Z]{1,2})\b/i.exec(l);
-      if (m) { res.actions.push({ type: 'click', label: m[1].toUpperCase() }); continue; }
+      if (m) { push({ type: 'click', label: m[1].toUpperCase() }); return; }
 
-      m = /^(?:TOUCHE|KEY|APPUYE|APPUIE|PRESS)\b\s*(?:sur\s+)?([A-Za-zÉéÀà]+)\b/i.exec(l);
-      if (m) { res.actions.push({ type: 'key', key: m[1] }); continue; }
-      if (/^(ENTR[ÉE]E|ENTER)\b/i.test(l)) { res.actions.push({ type: 'key', key: 'Entree' }); continue; }
+      m = /^(?:TOUCHE|KEY|APPUYE|APPUIE|PRESS)\b\s*(?:sur\s+)?([A-Za-z\u00c9\u00e9\u00c0\u00e0]+)\b/i.exec(l);
+      if (m) { push({ type: 'key', key: m[1] }); return; }
+      if (/^(ENTR[\u00c9E]E|ENTER)\b/i.test(l)) { push({ type: 'key', key: 'Entree' }); return; }
 
       m = /^SCROLL\b\s*(haut|bas|up|down)?/i.exec(l);
-      if (m) { res.actions.push({ type: 'scroll', dir: /^(haut|up)$/i.test(m[1] || 'bas') ? 'haut' : 'bas' }); continue; }
+      if (m) { push({ type: 'scroll', dir: /^(haut|up)$/i.test(m[1] || 'bas') ? 'haut' : 'bas' }); return; }
 
-      if (/^(NOUVELLE[_\s-]?VUE|VIEW|OBSERVE|REGARDE)\b/i.test(l)) { res.actions.push({ type: 'observe' }); continue; }
+      if (/^(NOUVELLE[_\s-]?VUE|VIEW|OBSERVE|REGARDE)\b/i.test(l)) { push({ type: 'observe' }); return; }
+
+      m = /^ATTENDS?[-_\s]?CHANGEMENT\b\s*(?:MAX\s*)?(\d{1,3})?\s*(?:secondes?|secs?|s)?\s*[.!]?$/i.exec(l);
+      if (m) { push({ type: 'attends-changement', max: Math.min(Math.max(Number(m[1]) || 10, 1), 30) }); return; }
+
+      m = /^(?:ATTENDS|ATTENDRE|WAIT)\b\s*(\d{1,2}(?:[.,]\d)?)?\s*(?:secondes?|secs?|s)?\s*[.!]?$/i.exec(l);
+      if (m) {
+        const s = m[1] ? Math.min(Math.max(parseFloat(String(m[1]).replace(',', '.')), 1), 30) : 3;
+        push({ type: 'attendre', s });
+        return;
+      }
 
       m = /^([A-Z]{1,2})\s*[.,;!]?$/.exec(l);
-      if (m) { res.actions.push({ type: 'click', label: m[1].toUpperCase() }); continue; }
+      if (m && !/^SI\b/.test(l)) { push({ type: 'click', label: m[1].toUpperCase() }); return; }
 
       res.prose.push(l);
+    };
+
+    for (const raw of (text || '').split('\n')) {
+      let l = raw.trim().replace(/^[*\u2022\-\u2013\d.)\]\s]+/, '').trim();
+      if (!l || /^```/.test(l)) continue;
+      if (/^(R[\u00c9E]FL[\u00c9E]CH|ANALYSE|OBSERVATION|COMMENTAIRE|NOTE)\s*:/i.test(l)) { res.prose.push(l.replace(/^[^:]*:\s*/, '')); continue; }
+
+      if (/^(?:FIN|END)[-_.\s]?SI\b/i.test(l)) { fermerGrp(); continue; }
+
+      const m = /^SI\b\s*(?:(PAS)\s+)?["\u201c](.+?)["\u201d]\s*(?:(PAS)\s+)?ALORS\b[.!:;]?\s*(.*)$/i.exec(l);
+      if (m) {
+        fermerGrp();
+        grp = { type: 'si', texte: m[2].trim(), negate: !!(m[1] || m[3]), actions: [] };
+        const suite = m[4].replace(/^[.!:;\s]+|[.!:;\s]+$/g, '');
+        if (suite) { traiterLigne(suite); fermerGrp(); }
+        continue;
+      }
+
+      traiterLigne(l);
     }
+    fermerGrp();
     return res;
   }
 
@@ -1486,6 +1521,35 @@
     runLoop().catch(failLoop);
   }
 
+  // ---------- attentes et conditions ----------
+
+  function textePageNormalise() {
+    const t = (document.body && document.body.innerText) || '';
+    return ' ' + t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim() + ' ';
+  }
+
+  function pageContient(s) {
+    const q = String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+    return q ? textePageNormalise().includes(q) : false;
+  }
+
+  function signaturePage() {
+    const n = document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[role="textbox"]').length;
+    const t = (document.body && document.body.innerText) || '';
+    return location.href + '|' + n + '|' + t.length;
+  }
+
+  async function attendreChangement(maxS) {
+    const sig0 = signaturePage();
+    const debut = Date.now();
+    while (Date.now() - debut < Math.round(maxS * 1000)) {
+      await sleep(400);
+      if (!task || !task.running || navigating) return false;
+      if (signaturePage() !== sig0) return true;
+    }
+    return false;
+  }
+
   async function runLoop() {
     // Départ direct : si la tâche cite une URL ou un raccourci, on y va sans demander à l'IA.
     if (task && task.running && task.step === 0 && task.actions === 0) {
@@ -1597,23 +1661,22 @@
       // --- exécution ---
       const results = [];
       let failed = parsed.actions.length > MAX_ACTIONS_PER_TURN;
-      for (const a of parsed.actions.slice(0, MAX_ACTIONS_PER_TURN)) {
-        if (!task.running || navigating) break;
+      const execUne = async (a) => {
+        if (!task.running || navigating) return false;
 
         if (a.type === 'open') {
           results.push(`OK : navigation vers ${a.url}`);
           addMsg('act', `Ouvre ${a.url}`);
           go(a.url, results);
-          return;
+          return false;
         }
-        if (a.type === 'observe') { results.push('OK : nouvelle vue demandée'); failed = true; break; }
+        if (a.type === 'observe') { results.push('OK : nouvelle vue demandée'); return false; }
         if (a.type === 'scroll' && snap.count > 0 && !snap.hasOff && scrollWarned !== location.href) {
           scrollWarned = location.href;
           const msg = "SCROLL refusé : tout ce qui est visible est déjà listé (aucun élément « hors écran »). Choisis une étiquette de la liste et fais CLIC dessus.";
           results.push(`ÉCHEC : ${msg}`);
           addMsg('warn', msg);
-          failed = true;
-          break;
+          return false;
         }
 
         // Garde anti-boucle : la même action (même cible) répétée 3 fois de suite sans
@@ -1625,8 +1688,7 @@
           const msg = `ACTION RÉPÉTÉE ${task.sameActionCount} FOIS sans avancer (${akey}) : la page ne réagit pas. Choisis une AUTRE étiquette dans [ÉLÉMENTS INTERACTIFS], ou réponds FIN si la tâche est déjà accomplie.`;
           results.push(`ÉCHEC : ${msg}`);
           addMsg('warn', msg);
-          failed = true;
-          break;
+          return false;
         }
 
         let r;
@@ -1639,15 +1701,64 @@
           results.push(`OK : ${r.msg}`);
           addMsg('act', r.msg);
           await sleep(SETTLE_MS);
-          if (r.scrolled) { results.push('Page défilée : utilise les nouvelles étiquettes au tour suivant.'); failed = true; break; }
-        } else {
-          const err = (r && (r.err || r.msg)) || 'échec';
-          results.push(`ÉCHEC : ${err}`);
-          addMsg('warn', err);
-          results.push('La page a probablement changé : utilise la NOUVELLE description ci-dessous.');
-          failed = true;
-          break;
+          if (r.scrolled) { results.push('Page défilée : utilise les nouvelles étiquettes au tour suivant.'); return false; }
+          return true;
         }
+        const err = (r && (r.err || r.msg)) || 'échec';
+        results.push(`ÉCHEC : ${err}`);
+        addMsg('warn', err);
+        results.push('La page a probablement changé : utilise la NOUVELLE description ci-dessous.');
+        return false;
+      };
+
+      for (const a of parsed.actions.slice(0, MAX_ACTIONS_PER_TURN)) {
+        if (!task.running || navigating) break;
+
+        if (a.type === 'attendre') {
+          results.push(`OK : attente de ${a.s} s avant la prochaine vue de la page`);
+          addMsg('act', `Attente de ${a.s} s…`);
+          await sleep(Math.round(a.s * 1000));
+          continue;
+        }
+
+        if (a.type === 'attends-changement') {
+          const change = await attendreChangement(a.max);
+          const msg = change
+            ? `Page changée pendant l'attente (max ${a.max} s) : les nouvelles étiquettes arrivent au tour suivant.`
+            : `Aucun changement détecté en ${a.max} s : utilise les étiquettes actuelles ou choisis une autre approche.`;
+          results.push(`${change ? 'OK' : 'NOTE'} : ${msg}`);
+          addMsg(change ? 'act' : 'warn', msg);
+          continue;
+        }
+
+        if (a.type === 'si') {
+          const remplie = pageContient(a.texte) !== a.negate;
+          if (!remplie) {
+            const msg = `Condition non remplie (${a.negate ? 'PAS ' : ''}« ${clip(a.texte, 60)} ») : ${a.actions.length} action(s) sautée(s).`;
+            results.push('CONDITION : ' + msg);
+            addMsg('warn', msg);
+            continue;
+          }
+          results.push(`OK : condition ${a.negate ? 'PAS ' : ''}« ${clip(a.texte, 60)} » remplie : ${a.actions.length} action(s)`);
+          addMsg('act', `Condition remplie (${a.negate ? 'sans ' : ''}« ${clip(a.texte, 40)} ») : ${a.actions.length} action(s)`);
+          for (const sub of a.actions.slice(0, MAX_ACTIONS_PER_TURN)) {
+            if (!task.running || navigating) break;
+            if (sub.type === 'attendre' || sub.type === 'attends-changement') {
+              if (sub.type === 'attendre') {
+                await sleep(Math.round(sub.s * 1000));
+                results.push(`OK : attente de ${sub.s} s`);
+              } else {
+                const ch = await attendreChangement(sub.max);
+                results.push(`${ch ? 'OK' : 'NOTE'} : ${ch ? `page changée pendant l'attente (max ${sub.max} s)` : `aucun changement détecté en ${sub.max} s`}`);
+              }
+              continue;
+            }
+            if (!(await execUne(sub))) { failed = true; break; }
+          }
+          continue;
+        }
+
+        if (!(await execUne(a))) { failed = true; break; }
       }
 
       // FIN arrivé dans la même réponse que les actions : on conclut seulement si tout s'est bien passé.
@@ -1832,5 +1943,5 @@
     GM_registerMenuCommand('Diagnostic panneau IA externe', () => { buildUI(); setOpen(true); diagnoseExternalAI(); });
   } catch (e) { console.error('[Horde] menu indisponible :', e); }
 
-  console.log('[Horde] v2.6 chargé sur', location.hostname);
+  console.log('[Horde] v2.6.4 chargé sur', location.hostname);
 })();
