@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChromHorde (Violentmonkey)
 // @namespace    chromhorde
-// @version      2.6.4
+// @version      2.6.5
 // @description  Agent IA Horde : pilote le navigateur, cible mieux Discord et conserve le contexte pour reprendre les tâches.
 // @author       ChromHorde
 // @match        *://*/*
@@ -39,7 +39,7 @@
   const MAX_STEPS = 20;
   const MAX_ACTIONS_PER_TURN = 8;
   const REPLY_TOKENS = 700;
-  const PROMPT_BUDGET_CHARS = 8000;
+  const PROMPT_BUDGET_CHARS = 12000;
   const MAX_ELEMENTS = 90;
   const MAX_TEXT_CHARS = 7000;
   const CURSOR_MS = 650;
@@ -372,6 +372,7 @@
       '- Si la tâche demande d\'ouvrir un site et que tu n\'es pas dessus (voir URL), ta première action est OUVRE.',
       '- Si la tâche contient une URL, ou un raccourci listé plus bas, OUVRE cette URL exacte en premier (jamais la page d\'accueil du site).',
       '- SCROLL est LENT et presque toujours inutile : n\'utilise PAS SCROLL si l\'élément voulu (bouton, lien, champ) figure déjà dans la liste, même s\'il n\'est pas en haut. Sur une page d\'accroche, cherche d\'abord un bouton « Continuer dans le navigateur » / « Ouvrir dans le navigateur » / « Se connecter » et CLIQUE dessus.',
+      '- CONVERSATION (Gemini, ChatGPT, forums…) : lis la DERNIÈRE réponse dans [CONTENU PRINCIPAL] avant de répondre — si le début a été omis, la fin (la plus récente) est toujours conservée. Après avoir envoyé un message, fais ATTENDS-CHANGEMENT, puis réponds à la NOUVELLE réponse affichée. N\'envoie JAMAIS deux fois le même texte.',
       '- DISCORD : si la description contient [DISCORD] et un « champ de message Discord », utilise immédiatement ECRIS sur cette étiquette. Ne clique JAMAIS sur « Recherche ou lance une conversation » pour envoyer un message. Si le bon correspondant est déjà ouvert, ne reclique pas sur son nom.',
       ...shortcutPromptLines(),
       '- Tu peux enchaîner plusieurs actions dans une réponse (max ' + MAX_ACTIONS_PER_TURN + '), ex : remplir un champ puis TOUCHE Entrée.',
@@ -656,16 +657,26 @@
   function collectContextText() {
     const parts = [];
     for (const n of document.querySelectorAll('h1, h2, h3, p, li, th, caption')) {
-      if (parts.length > 40) break;
+      if (parts.length >= 150) break;
       if (!visible(n)) continue;
       if (n.closest(INTERACTIVE)) continue;
-      const t = clip(n.textContent, 120);
+      const t = clip(n.textContent, 300);
       if (!t || t.length < 3) continue;
       const tag = n.tagName.toLowerCase();
       if (tag === 'p' || tag === 'li') { if (t.length < 25) continue; parts.push(t); }
       else parts.push((tag === 'h1' ? '# ' : tag === 'h2' ? '## ' : tag === 'h3' ? '### ' : '') + t);
     }
     return parts;
+  }
+
+  // En cas de dépassement du budget, on conserve la FIN de la liste (les messages les plus
+  // récents d'une conversation) plutôt que le début.
+  function garderFin(list, budget) {
+    let total = 0;
+    for (const t of list) total += t.length + 1;
+    const out = list.slice();
+    while (out.length > 1 && total > budget) total -= out.shift().length + 1;
+    return out;
   }
 
   function labelFor(i) {
@@ -722,8 +733,16 @@
     }
 
     const ctx = [];
-    let ctxUsed = Math.max(0, 1600 - used);
-    for (const t of collectContextText()) {
+    const allCtx = collectContextText();
+    let ctxUsed = Math.max(600, 7200 - used);
+    let totalCtx = 0;
+    for (const t of allCtx) totalCtx += t.length + 1;
+    let ctxList = allCtx;
+    if (totalCtx > ctxUsed && allCtx.length > 1) {
+      ctxList = garderFin(allCtx, ctxUsed);
+      ctx.push('(… début du contenu omis — la fin de la page, plus récente, est conservée …)');
+    }
+    for (const t of ctxList) {
       const cost = t.length + 1;
       if (ctxUsed - cost < 0) break;
       ctxUsed -= cost;
@@ -1943,5 +1962,5 @@
     GM_registerMenuCommand('Diagnostic panneau IA externe', () => { buildUI(); setOpen(true); diagnoseExternalAI(); });
   } catch (e) { console.error('[Horde] menu indisponible :', e); }
 
-  console.log('[Horde] v2.6.4 chargé sur', location.hostname);
+  console.log('[Horde] v2.6.5 chargé sur', location.hostname);
 })();
